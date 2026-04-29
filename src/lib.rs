@@ -27,13 +27,17 @@ impl Bitstring {
     /// Panics if `bits_len > 256`.
     fn new(mut bits: [u8; 32], bits_len: usize) -> Self {
         assert!(bits_len <= 256, "bits_len must be <= 256");
-        // Zero-pad the bits in the last byte
-        let start_byte = bits_len / 8;
-        let start_bit = bits_len % 8;
-        bits[start_byte] &= 0xFF >> (8 - start_bit);
-        // Zero-pad the remaining bytes
-        for i in (start_byte + 1)..32 {
-            bits[i] = 0;
+
+        // Do some zero-padding if the length is less than 256
+        if bits_len < 256 {
+            // Zero-pad the bits in the last byte
+            let first_nonfull_byte = bits_len / 8;
+            let num_final_bits = bits_len % 8;
+            bits[first_nonfull_byte] &= 0xFF >> (8 - num_final_bits);
+            // Zero-pad the remaining bytes
+            bits.iter_mut()
+                .skip(first_nonfull_byte)
+                .for_each(|b| *b = 0);
         }
 
         // Invariant is maintained because of the zero-padding we did
@@ -62,7 +66,8 @@ impl Bitstring {
             .take(max_bytes_len)
             .zip(other.bits.iter().take(max_bytes_len))
         {
-            let byte_sim = (b1 ^ b2).leading_zeros();
+            // We count trailing zeros because we index bytes from LSB to MSB
+            let byte_sim = (b1 ^ b2).trailing_zeros();
             similarity += byte_sim;
 
             // If the bytes don't fully agree, then the common prefix stops at this byte
@@ -72,13 +77,13 @@ impl Bitstring {
         }
 
         // Now compute the similarity of the first non-full byte, if there is one
-        if max_bytes_len == 256 {
+        if max_bytes_len == 32 {
             return similarity as u8;
         }
-        // XOR the two bytes and return min(leadingZeros, numBitsBeingCompared)
+        // XOR the two bytes and return min(trailingZeros, numBitsBeingCompared)
         let num_bits_to_compare = max_bits_len - 8 * max_bytes_len;
         let xor = self.bits[max_bytes_len] ^ other.bits[max_bytes_len];
-        let last_bits_similarity = core::cmp::min(xor.leading_zeros(), num_bits_to_compare as u32);
+        let last_bits_similarity = core::cmp::min(xor.trailing_zeros(), num_bits_to_compare as u32);
         similarity += last_bits_similarity;
 
         similarity as u8
@@ -92,7 +97,7 @@ impl Bitstring {
         let mut bits = [0u8; 32];
 
         // Copy the full bytes
-        bits.copy_from_slice(&self.bits[..prefix_bytelen]);
+        bits[..prefix_bytelen].copy_from_slice(&self.bits[..prefix_bytelen]);
         // Copy the partial byte, if there is one
         if prefix_bitlen % 8 != 0 {
             // Copy the bottom `prefix_bitlen % 8` bits from self, padding the rest with zeros
