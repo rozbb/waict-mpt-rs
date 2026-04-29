@@ -213,4 +213,292 @@ fn set_leaf_stage3(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ==================== Bitstring::new ====================
+
+    #[test]
+    fn new_full_256_bits() {
+        // BUG: panics because start_byte = 32 is OOB on bits[32]
+        let bits = [0xFF; 32];
+        let bs = Bitstring::new(bits, 256);
+        assert_eq!(bs.bits, bits);
+        assert_eq!(bs.bits_len, 256);
+    }
+
+    #[test]
+    fn new_zero_length() {
+        // BUG: panics because 0xFF >> 8 is a shift overflow
+        let bits = [0xFF; 32];
+        let bs = Bitstring::new(bits, 0);
+        assert_eq!(bs.bits, [0u8; 32]);
+        assert_eq!(bs.bits_len, 0);
+    }
+
+    #[test]
+    fn new_byte_aligned_length() {
+        // BUG: panics because start_bit == 0 causes 0xFF >> 8 shift overflow
+        let bits = [0xFF; 32];
+        let bs = Bitstring::new(bits, 8);
+        assert_eq!(bs.bits[0], 0xFF);
+        for i in 1..32 {
+            assert_eq!(bs.bits[i], 0, "byte {} should be zero", i);
+        }
+        assert_eq!(bs.bits_len, 8);
+    }
+
+    #[test]
+    fn new_byte_aligned_16() {
+        // BUG: same shift overflow when bits_len is any multiple of 8
+        let bits = [0xFF; 32];
+        let bs = Bitstring::new(bits, 16);
+        assert_eq!(bs.bits[0], 0xFF);
+        assert_eq!(bs.bits[1], 0xFF);
+        for i in 2..32 {
+            assert_eq!(bs.bits[i], 0, "byte {} should be zero", i);
+        }
+    }
+
+    #[test]
+    fn new_partial_byte_zeroes_high_bits() {
+        // bits_len = 3 means keep only 3 bits of byte 0
+        let bits = [0xFF; 32];
+        let bs = Bitstring::new(bits, 3);
+        // This mask depends on bit ordering convention (see Bug 4 note).
+        // Current code: 0xFF >> (8 - 3) = 0xFF >> 5 = 0b0000_0111 (keeps low 3 bits)
+        assert_eq!(bs.bits[0], 0b0000_0111);
+        for i in 1..32 {
+            assert_eq!(bs.bits[i], 0);
+        }
+    }
+
+    #[test]
+    fn new_preserves_bits_within_length() {
+        let mut bits = [0u8; 32];
+        bits[0] = 0b1010_1010;
+        bits[1] = 0b1100_0011;
+        let bs = Bitstring::new(bits, 12);
+        assert_eq!(bs.bits[0], 0b1010_1010);
+        // 12 bits = 1 full byte + 4 bits. Mask: 0xFF >> 4 = 0x0F
+        assert_eq!(bs.bits[1], 0b0000_0011);
+    }
+
+    #[test]
+    #[should_panic(expected = "bits_len must be <= 256")]
+    fn new_panics_on_oversized_length() {
+        Bitstring::new([0; 32], 257);
+    }
+
+    // ==================== PartialEq ====================
+
+    #[test]
+    fn eq_same_bits_same_len() {
+        let a = Bitstring::new([0xAB; 32], 5);
+        let b = Bitstring::new([0xAB; 32], 5);
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn eq_different_trailing_bits_ignored() {
+        // Trailing bits beyond bits_len should be zeroed by new, so these should be equal
+        let mut bits_a = [0u8; 32];
+        bits_a[0] = 0b0000_0011;
+        let mut bits_b = [0u8; 32];
+        bits_b[0] = 0b1111_1111;
+        let a = Bitstring::new(bits_a, 2);
+        let b = Bitstring::new(bits_b, 2);
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn neq_different_length_same_bits() {
+        let a = Bitstring::new([0; 32], 3);
+        let b = Bitstring::new([0; 32], 4);
+        assert_ne!(a, b);
+    }
+
+    // ==================== PartialOrd / Ord ====================
+
+    #[test]
+    fn ord_shorter_is_less() {
+        let a = Bitstring::new([0xFF; 32], 3);
+        let b = Bitstring::new([0x00; 32], 5);
+        assert!(a < b, "shorter bitstring should be less regardless of bits");
+    }
+
+    #[test]
+    fn ord_same_length_compares_bits() {
+        let mut bits_a = [0u8; 32];
+        bits_a[0] = 0b0000_0001;
+        let mut bits_b = [0u8; 32];
+        bits_b[0] = 0b0000_0010;
+        let a = Bitstring::new(bits_a, 3);
+        let b = Bitstring::new(bits_b, 3);
+        assert!(a < b, "lexicographic byte comparison");
+    }
+
+    #[test]
+    fn ord_equal() {
+        let a = Bitstring::new([0xAB; 32], 5);
+        let b = Bitstring::new([0xAB; 32], 5);
+        assert_eq!(a.cmp(&b), std::cmp::Ordering::Equal);
+    }
+
+    // ==================== similarity ====================
+
+    #[test]
+    fn similarity_identical_short() {
+        let a = Bitstring::new([0xAB; 32], 5);
+        let b = Bitstring::new([0xAB; 32], 5);
+        // Identical bitstrings of length 5 should have similarity 5
+        assert_eq!(a.similarity(&b), 5);
+    }
+
+    #[test]
+    fn similarity_completely_different() {
+        let mut bits_a = [0u8; 32];
+        let mut bits_b = [0u8; 32];
+        // Make bit 0 differ
+        bits_a[0] = 0b0000_0001; // LSB set
+        bits_b[0] = 0b0000_0000;
+        let a = Bitstring::new(bits_a, 1);
+        let b = Bitstring::new(bits_b, 1);
+        // BUG exposure: if similarity uses leading_zeros, this will return 1 instead of 0
+        // because 0b0000_0001 ^ 0b0000_0000 = 0b0000_0001, leading_zeros = 7, min(7,1) != 0
+        // With trailing_zeros it would correctly return 0.
+        assert_eq!(a.similarity(&b), 0);
+    }
+
+    #[test]
+    fn similarity_one_bit_common_prefix() {
+        let mut bits_a = [0u8; 32];
+        let mut bits_b = [0u8; 32];
+        // Using MSB-first convention (what leading_zeros computes):
+        // If bit 0 = MSB: bits_a[0] = 0b1000_0000, bits_b[0] = 0b1100_0000 share bit 0
+        // Using LSB-first convention (what trailing_zeros computes):
+        // If bit 0 = LSB: bits_a[0] = 0b0000_0001, bits_b[0] = 0b0000_0011 share bit 0
+        //
+        // The code uses leading_zeros, so this test uses MSB-first:
+        bits_a[0] = 0b1000_0000;
+        bits_b[0] = 0b0100_0000;
+        let a = Bitstring::new(bits_a, 8);
+        let b = Bitstring::new(bits_b, 8);
+        // BUG: will panic because bits_len=8 triggers new() shift overflow
+        // If new() were fixed, leading_zeros(0b1100_0000) = 0, so similarity = 0 here
+        assert_eq!(a.similarity(&b), 0);
+    }
+
+    #[test]
+    fn similarity_partial_byte_boundary() {
+        let mut bits_a = [0u8; 32];
+        let mut bits_b = [0u8; 32];
+        bits_a[0] = 0b0000_0111;
+        bits_b[0] = 0b0000_0101;
+        let a = Bitstring::new(bits_a, 3);
+        let b = Bitstring::new(bits_b, 3);
+        // XOR = 0b0000_0010, leading_zeros = 6, min(6, 3) = 3?
+        // But the actual difference is in bit position 1 (if LSB-first), so similarity should be 1
+        // With leading_zeros the result would be 3, which is wrong (claims all 3 bits match)
+        let sim = a.similarity(&b);
+        assert!(
+            sim < 3,
+            "bits differ, similarity should be < 3, got {}",
+            sim
+        );
+    }
+
+    #[test]
+    fn similarity_empty_bitstrings() {
+        let a = Bitstring::new([0; 32], 0);
+        let b = Bitstring::new([0; 32], 0);
+        // Empty bitstrings have 0 common prefix bits
+        assert_eq!(a.similarity(&b), 0);
+    }
+
+    #[test]
+    fn similarity_different_lengths() {
+        let a = Bitstring::new([0; 32], 3);
+        let b = Bitstring::new([0; 32], 7);
+        // Both are all zeros, so all bits match up to max_bits_len = 7
+        assert_eq!(a.similarity(&b), 7);
+    }
+
+    #[test]
+    fn similarity_full_length_different() {
+        // BUG: max_bytes_len == 256 check should be == 32, causing OOB on line 80
+        let mut bits_a = [0u8; 32];
+        let bits_b = [0u8; 32];
+        bits_a[31] = 0x01;
+        let a = Bitstring::new(bits_a, 255);
+        let b = Bitstring::new(bits_b, 255);
+        // Should not panic — 255 bits means max_bytes_len = 31
+        let _sim = a.similarity(&b);
+    }
+
+    // ==================== common_prefix ====================
+
+    #[test]
+    fn common_prefix_identical_short() {
+        let a = Bitstring::new([0xAB; 32], 5);
+        let b = Bitstring::new([0xAB; 32], 5);
+        let prefix = a.common_prefix(&b);
+        assert_eq!(prefix.bits_len, 5);
+        assert_eq!(prefix.bits[0], a.bits[0]);
+    }
+
+    #[test]
+    fn common_prefix_no_common_bits() {
+        let mut bits_a = [0u8; 32];
+        let mut bits_b = [0u8; 32];
+        bits_a[0] = 0b1000_0000;
+        bits_b[0] = 0b0000_0000;
+        let a = Bitstring::new(bits_a, 4);
+        let b = Bitstring::new(bits_b, 4);
+        // Depending on similarity result, prefix should be 0-length
+        let prefix = a.common_prefix(&b);
+        // BUG: common_prefix will panic on copy_from_slice mismatch if prefix_bytelen != 32
+        assert_eq!(prefix.bits_len, 0);
+    }
+
+    #[test]
+    fn common_prefix_multi_byte() {
+        // BUG: bits.copy_from_slice panics because dest is 32 bytes but src is prefix_bytelen
+        let mut bits_a = [0u8; 32];
+        let mut bits_b = [0u8; 32];
+        bits_a[0] = 0xFF;
+        bits_a[1] = 0xFF;
+        bits_a[2] = 0b1010_0000;
+        bits_b[0] = 0xFF;
+        bits_b[1] = 0xFF;
+        bits_b[2] = 0b1100_0000;
+        let a = Bitstring::new(bits_a, 20);
+        let b = Bitstring::new(bits_b, 20);
+        let prefix = a.common_prefix(&b);
+        // The first 16 bits (2 bytes) are identical, then they differ
+        assert!(prefix.bits_len >= 16);
+    }
+
+    #[test]
+    fn common_prefix_is_valid_bitstring() {
+        // The returned prefix should satisfy the zero-padding invariant
+        let mut bits_a = [0u8; 32];
+        let mut bits_b = [0u8; 32];
+        bits_a[0] = 0b0000_0111;
+        bits_b[0] = 0b0000_0011;
+        let a = Bitstring::new(bits_a, 4);
+        let b = Bitstring::new(bits_b, 4);
+        let prefix = a.common_prefix(&b);
+        // Verify trailing bits are zero
+        if prefix.bits_len < 8 {
+            let mask = if prefix.bits_len == 0 {
+                0x00
+            } else {
+                0xFF >> (8 - (prefix.bits_len % 8))
+            };
+            assert_eq!(
+                prefix.bits[0] & !mask,
+                0,
+                "bits beyond bits_len should be zero"
+            );
+        }
+    }
 }
