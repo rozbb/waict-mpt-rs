@@ -14,7 +14,7 @@ pub struct Leaf {
 struct Bitstring {
     // Invariant: every bit after bits_len is 0. This invariant is what makes PartialEq a well-formed
     // equality relation.
-    // We count bytes starting at bits[0], and we count bits from least to most significant within
+    // We count bytes starting at bits[0], and we count bits from most to least significant within
     // each byte
     bits: [u8; 32],
     bits_len: usize,
@@ -33,8 +33,8 @@ impl Bitstring {
             let first_nonfull_byte = bits_len / 8;
             let num_final_bits = bits_len % 8;
             if num_final_bits > 0 {
-                // Zero-pad the high bits in the partial byte
-                bits[first_nonfull_byte] &= 0xFF >> (8 - num_final_bits);
+                // Zero-pad the low bits in the partial byte
+                bits[first_nonfull_byte] &= 0xFF << (8 - num_final_bits);
                 // Zero-pad the remaining bytes
                 bits.iter_mut()
                     .skip(first_nonfull_byte + 1)
@@ -73,8 +73,8 @@ impl Bitstring {
             .take(max_bytes_len)
             .zip(other.bits.iter().take(max_bytes_len))
         {
-            // We count trailing zeros because we index bytes from LSB to MSB
-            let byte_sim = (b1 ^ b2).trailing_zeros();
+            // We count leading zeros because we index bits from MSB to LSB
+            let byte_sim = (b1 ^ b2).leading_zeros();
             similarity += byte_sim;
 
             // If the bytes don't fully agree, then the common prefix stops at this byte
@@ -87,10 +87,10 @@ impl Bitstring {
         if max_bytes_len == 32 {
             return similarity as u8;
         }
-        // XOR the two bytes and return min(trailingZeros, numBitsBeingCompared)
+        // XOR the two bytes and return min(leadingZeros, numBitsBeingCompared)
         let num_bits_to_compare = max_bits_len - 8 * max_bytes_len;
         let xor = self.bits[max_bytes_len] ^ other.bits[max_bytes_len];
-        let last_bits_similarity = core::cmp::min(xor.trailing_zeros(), num_bits_to_compare as u32);
+        let last_bits_similarity = core::cmp::min(xor.leading_zeros(), num_bits_to_compare as u32);
         similarity += last_bits_similarity;
 
         similarity as u8
@@ -107,8 +107,8 @@ impl Bitstring {
         bits[..prefix_bytelen].copy_from_slice(&self.bits[..prefix_bytelen]);
         // Copy the partial byte, if there is one
         if prefix_bitlen % 8 != 0 {
-            // Copy the bottom `prefix_bitlen % 8` bits from self, padding the rest with zeros
-            bits[prefix_bytelen] = self.bits[prefix_bytelen] & (0xFF >> (8 - (prefix_bitlen % 8)));
+            // Copy the top `prefix_bitlen % 8` bits from self, padding the rest with zeros
+            bits[prefix_bytelen] = self.bits[prefix_bytelen] & (0xFF << (8 - (prefix_bitlen % 8)));
         }
 
         Bitstring {
@@ -267,13 +267,12 @@ mod tests {
     }
 
     #[test]
-    fn new_partial_byte_zeroes_high_bits() {
-        // bits_len = 3 means keep only 3 bits of byte 0
+    fn new_partial_byte_zeroes_low_bits() {
+        // bits_len = 3 means keep only the top 3 bits of byte 0
         let bits = [0xFF; 32];
         let bs = Bitstring::new(bits, 3);
-        // This mask depends on bit ordering convention (see Bug 4 note).
-        // Current code: 0xFF >> (8 - 3) = 0xFF >> 5 = 0b0000_0111 (keeps low 3 bits)
-        assert_eq!(bs.bits[0], 0b0000_0111);
+        // MSB-first: 0xFF << (8 - 3) = 0xFF << 5 = 0b1110_0000 (keeps top 3 bits)
+        assert_eq!(bs.bits[0], 0b1110_0000);
         for i in 1..32 {
             assert_eq!(bs.bits[i], 0);
         }
@@ -286,8 +285,8 @@ mod tests {
         bits[1] = 0b1100_0011;
         let bs = Bitstring::new(bits, 12);
         assert_eq!(bs.bits[0], 0b1010_1010);
-        // 12 bits = 1 full byte + 4 bits. Mask: 0xFF >> 4 = 0x0F
-        assert_eq!(bs.bits[1], 0b0000_0011);
+        // 12 bits = 1 full byte + 4 bits. MSB mask: 0xFF << 4 = 0xF0
+        assert_eq!(bs.bits[1], 0b1100_0000);
     }
 
     #[test]
@@ -309,9 +308,9 @@ mod tests {
     fn eq_different_trailing_bits_ignored() {
         // Trailing bits beyond bits_len should be zeroed by new, so these should be equal
         let mut bits_a = [0u8; 32];
-        bits_a[0] = 0b0000_0011;
+        bits_a[0] = 0b1100_0000;
         let mut bits_b = [0u8; 32];
-        bits_b[0] = 0b1111_1111;
+        bits_b[0] = 0b1100_1111;
         let a = Bitstring::new(bits_a, 2);
         let b = Bitstring::new(bits_b, 2);
         assert_eq!(a, b);
@@ -336,9 +335,9 @@ mod tests {
     #[test]
     fn ord_same_length_compares_bits() {
         let mut bits_a = [0u8; 32];
-        bits_a[0] = 0b0000_0001;
+        bits_a[0] = 0b0010_0000;
         let mut bits_b = [0u8; 32];
-        bits_b[0] = 0b0000_0010;
+        bits_b[0] = 0b0100_0000;
         let a = Bitstring::new(bits_a, 3);
         let b = Bitstring::new(bits_b, 3);
         assert!(a < b, "lexicographic byte comparison");
@@ -365,8 +364,8 @@ mod tests {
     fn similarity_completely_different() {
         let mut bits_a = [0u8; 32];
         let bits_b = [0u8; 32];
-        // Make bit 0 (LSB) differ
-        bits_a[0] = 0b0000_0001;
+        // Make bit 0 (MSB) differ
+        bits_a[0] = 0b1000_0000;
         let a = Bitstring::new(bits_a, 1);
         let b = Bitstring::new(bits_b, 1);
         assert_eq!(a.similarity(&b), 0);
@@ -376,9 +375,9 @@ mod tests {
     fn similarity_one_bit_common_prefix() {
         let mut bits_a = [0u8; 32];
         let mut bits_b = [0u8; 32];
-        // LSB-first: bits_a and bits_b share bit 0 (LSB) but differ at bit 1
-        bits_a[0] = 0b0000_0001;
-        bits_b[0] = 0b0000_0011;
+        // MSB-first: bits_a and bits_b share bit 0 (MSB) but differ at bit 1
+        bits_a[0] = 0b1000_0000;
+        bits_b[0] = 0b1100_0000;
         let a = Bitstring::new(bits_a, 8);
         let b = Bitstring::new(bits_b, 8);
         assert_eq!(a.similarity(&b), 1);
@@ -388,12 +387,12 @@ mod tests {
     fn similarity_partial_byte_boundary() {
         let mut bits_a = [0u8; 32];
         let mut bits_b = [0u8; 32];
-        // LSB-first: both share bit 0, differ at bit 1
-        bits_a[0] = 0b0000_0111;
-        bits_b[0] = 0b0000_0101;
+        // MSB-first: both share bit 0, differ at bit 1
+        bits_a[0] = 0b1110_0000;
+        bits_b[0] = 0b1010_0000;
         let a = Bitstring::new(bits_a, 3);
         let b = Bitstring::new(bits_b, 3);
-        // XOR = 0b0000_0010, trailing_zeros = 1, min(1, 3) = 1
+        // XOR = 0b0100_0000, leading_zeros = 1, min(1, 3) = 1
         assert_eq!(a.similarity(&b), 1);
     }
 
@@ -438,8 +437,8 @@ mod tests {
     fn common_prefix_no_common_bits() {
         let mut bits_a = [0u8; 32];
         let bits_b = [0u8; 32];
-        // LSB-first: bit 0 differs
-        bits_a[0] = 0b0000_0001;
+        // MSB-first: bit 0 (MSB) differs
+        bits_a[0] = 0b1000_0000;
         let a = Bitstring::new(bits_a, 4);
         let b = Bitstring::new(bits_b, 4);
         let prefix = a.common_prefix(&b);
@@ -452,15 +451,15 @@ mod tests {
         let mut bits_b = [0u8; 32];
         bits_a[0] = 0xFF;
         bits_a[1] = 0xFF;
-        bits_a[2] = 0b0000_1010;
+        bits_a[2] = 0b1010_0000;
         bits_b[0] = 0xFF;
         bits_b[1] = 0xFF;
-        bits_b[2] = 0b0000_1100;
+        bits_b[2] = 0b1100_0000;
         let a = Bitstring::new(bits_a, 20);
         let b = Bitstring::new(bits_b, 20);
         let prefix = a.common_prefix(&b);
-        // The first 16 bits (2 full bytes) match. In byte 2: XOR = 0b0000_0110,
-        // trailing_zeros = 1, so 1 more bit matches. Total = 17.
+        // The first 16 bits (2 full bytes) match. In byte 2: XOR = 0b0110_0000,
+        // leading_zeros = 1, so 1 more bit matches. Total = 17.
         assert_eq!(prefix.bits_len, 17);
     }
 
@@ -469,8 +468,8 @@ mod tests {
         // The returned prefix should satisfy the zero-padding invariant
         let mut bits_a = [0u8; 32];
         let mut bits_b = [0u8; 32];
-        bits_a[0] = 0b0000_0111;
-        bits_b[0] = 0b0000_0011;
+        bits_a[0] = 0b1110_0000;
+        bits_b[0] = 0b1100_0000;
         let a = Bitstring::new(bits_a, 4);
         let b = Bitstring::new(bits_b, 4);
         let prefix = a.common_prefix(&b);
@@ -479,7 +478,7 @@ mod tests {
             let mask = if prefix.bits_len == 0 {
                 0x00
             } else {
-                0xFF >> (8 - (prefix.bits_len % 8))
+                0xFF << (8 - (prefix.bits_len % 8))
             };
             assert_eq!(
                 prefix.bits[0] & !mask,
