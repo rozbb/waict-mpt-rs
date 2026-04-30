@@ -2,12 +2,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use sha2::{Digest, Sha256};
 
-type Hash = [u8; 32];
+#[cfg(test)]
+mod test_util;
 
-pub struct Leaf {
-    key: [u8; 32],
-    value: [u8; 32],
-}
+type Hash = [u8; 32];
 
 /// A bit string of up to 256 bits
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,7 +53,7 @@ impl Bitstring {
     ///
     /// # Panics
     /// Panics if `self.bits = other.bits` and `self.bits_len = other.bits_len = 256`.
-    fn similarity(&self, other: &Bitstring) -> u8 {
+    pub(crate) fn similarity(&self, other: &Bitstring) -> u8 {
         // This assert means lets us cast our output to u8 below
         assert!(
             self.bits != other.bits || self.bits_len != 256 || other.bits_len != 256,
@@ -140,7 +138,7 @@ impl core::cmp::Ord for Bitstring {
     }
 }
 
-type Prefix = Bitstring;
+pub type Prefix = Bitstring;
 
 #[derive(Clone, Debug)]
 struct InteriorNode {
@@ -150,28 +148,29 @@ struct InteriorNode {
     children: Option<(Prefix, Prefix)>,
 }
 
-impl From<Leaf> for InteriorNode {
-    fn from(leaf: Leaf) -> Self {
-        let hash = Sha256::new()
-            .chain_update([0x00])
-            .chain_update(leaf.key)
-            .chain_update(leaf.value)
-            .finalize()
-            .into();
-        InteriorNode {
-            hash,
-            children: None,
-        }
-    }
+pub(crate) fn leaf_to_interior(key: [u8; 32], value: [u8; 32]) -> (Prefix, InteriorNode) {
+    let hash = Sha256::new()
+        .chain_update([0x00])
+        .chain_update(key)
+        .chain_update(value)
+        .finalize()
+        .into();
+
+    let node = InteriorNode {
+        hash,
+        children: None,
+    };
+
+    (Bitstring::new(key, 256), node)
 }
 
 /// Computes the parent node of two child nodes
 ///
 /// # Panics
 /// Panics if one node is a prefix of the other, or they are equal
-fn compute_parent(
-    (left_prefix, left_node): (&Prefix, &InteriorNode),
-    (right_prefix, right_node): (&Prefix, &InteriorNode),
+pub(crate) fn compute_parent(
+    (left_prefix, left_node): &(Prefix, InteriorNode),
+    (right_prefix, right_node): &(Prefix, InteriorNode),
 ) -> InteriorNode {
     let prefix = left_prefix.common_prefix(right_prefix);
     assert!(
