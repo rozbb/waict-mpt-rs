@@ -115,6 +115,10 @@ impl Bitstring {
             bits_len: prefix_bitlen,
         }
     }
+
+    fn is_prefix_of(&self, other: &Bitstring) -> bool {
+        self.common_prefix(other) == *self
+    }
 }
 
 impl core::cmp::PartialOrd for Bitstring {
@@ -164,22 +168,22 @@ pub(crate) fn leaf_to_interior(key: [u8; 32], value: [u8; 32]) -> (Prefix, Inter
     (Bitstring::new(key, 256), node)
 }
 
-/// Computes the parent node of two child nodes
+/// Computes the parent node of two child nodes, as well as the parent's prefix
 ///
 /// # Panics
 /// Panics if one node is a prefix of the other, or they are equal
 pub(crate) fn compute_parent(
     (left_prefix, left_node): &(Prefix, InteriorNode),
     (right_prefix, right_node): &(Prefix, InteriorNode),
-) -> InteriorNode {
-    let prefix = left_prefix.common_prefix(right_prefix);
+) -> (Prefix, InteriorNode) {
+    let parent_prefix = left_prefix.common_prefix(right_prefix);
     assert!(
-        prefix != *left_prefix && prefix != *right_prefix,
+        parent_prefix != *left_prefix && parent_prefix != *right_prefix,
         "One node is a prefix of the other"
     );
     // We can cast to u8 because it's impossible that the prefix is 256 bits long, since the input
     // nodes would have to be equal
-    let prefix_len = prefix.bits_len as u8;
+    let prefix_len = parent_prefix.bits_len as u8;
 
     // Sort the children
     let child_hashes = if left_prefix < right_prefix {
@@ -187,20 +191,127 @@ pub(crate) fn compute_parent(
     } else {
         (right_node.hash, left_node.hash)
     };
+    let child_prefixes = if left_prefix < right_prefix {
+        (left_prefix.clone(), right_prefix.clone())
+    } else {
+        (right_prefix.clone(), left_prefix.clone())
+    };
 
     let hash = Sha256::new()
         .chain_update([0x01, prefix_len])
-        .chain_update(prefix.bits)
+        .chain_update(parent_prefix.bits)
         .chain_update(child_hashes.0)
         .chain_update(child_hashes.1)
         .finalize()
         .into();
-    InteriorNode {
-        hash,
-        children: None,
-    }
+
+    (
+        parent_prefix,
+        InteriorNode {
+            hash,
+            children: Some(child_prefixes),
+        },
+    )
 }
 
+/// Given a key, returns all the prefixes of it
+fn set_leaf_stage1(key: [u8; 32]) -> BTreeSet<Prefix> {
+    (0..256).map(|i| Bitstring::new(key, i)).collect()
+}
+
+// Given a key and the results from stage 1, returns the prefixes that need to be fetched
+fn set_leaf_stage2(
+    key: [u8; 32],
+    stage1_result: &BTreeMap<Prefix, InteriorNode>,
+) -> BTreeSet<Prefix> {
+    // The results from stage 1 are the direct path prefixes. We need the copath prefixes as well,
+    // though
+    let key = Bitstring::new(key, 256);
+    stage1_result
+        .values()
+        .filter_map(|node| {
+            if let Some(children) = node.children.as_ref() {
+                // Pick the child that's not on the direct path
+                if children.0.is_prefix_of(&key) {
+                    Some(children.1.clone())
+                } else {
+                    Some(children.0.clone())
+                }
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+// Returns the interior nodes that need to be updated
+fn set_leaf_stage3(
+    key: [u8; 32],
+    value: [u8; 32],
+    all_results: &mut BTreeMap<Prefix, InteriorNode>,
+) -> BTreeMap<Prefix, InteriorNode> {
+    let (prefix, node) = leaf_to_interior(key, value);
+
+    // Base case: if there are no results, just return the node to insert
+    if all_results.is_empty() {
+        return BTreeMap::from([(prefix, node)]);
+    }
+
+    // Otherwise, first find the nearest neighbor to node out of all the provided prefixes, by similarity
+    let nearest_neighbor_prefix = all_results
+        .keys()
+        .max_by_key(|&p| p.similarity(&prefix))
+        .unwrap()
+        .clone();
+
+    let nearest_neighbor = all_results.get(&nearest_neighbor_prefix).unwrap().clone();
+
+    // Now merge the node with its nearest neighbor
+    let (parent_prefix, parent_node) = compute_parent(
+        &(prefix, node),
+        &(nearest_neighbor_prefix, nearest_neighbor),
+    );
+    let mut ret = BTreeMap::new();
+    ret.insert(parent_prefix.clone(), parent_node);
+
+    // Update the direct path nodes to the new parent
+    // For each truncation of the new node's prefix, see if that node exists. If so, we need to
+    // recompute the hash
+    for i in (0..parent_prefix.bits_len).rev() {
+        let candidate_ancestor_prefix = Prefix::new(parent_prefix.bits, i);
+        if let Some(candidate_ancestor) = all_results.get_mut(&candidate_ancestor_prefix) {
+            // Get the children and recompute this ancestor
+            let children_prefixes = candidate_ancestor
+                .children
+                .clone()
+                .expect("ancestors must have children");
+            // The children are guaranteed to be in the all_results map because they are on the
+            // copath to the key
+            let children = (
+                all_results.get(&children_prefixes.0).unwrap().clone(),
+                all_results.get(&children_prefixes.1).unwrap().clone(),
+            );
+
+            // Recompute the ancestor with the new children values (one of them has an updated hash)
+            let (_, new_candidate_ancestor) = compute_parent(
+                &(children_prefixes.0, children.0),
+                &(children_prefixes.1, children.1),
+            );
+
+            // Add this updated ancestor to the return map
+            ret.insert(
+                candidate_ancestor_prefix.clone(),
+                new_candidate_ancestor.clone(),
+            );
+            // Also update our working map with the new value
+            all_results.insert(candidate_ancestor_prefix.clone(), new_candidate_ancestor);
+        }
+    }
+
+    ret
+}
+
+/*
 /// Returns all prefixes of all key that need to be fetched, i.e., the direct paths
 fn set_leaf_stage1(keys: BTreeSet<[u8; 32]>) -> BTreeSet<Prefix> {
     unimplemented!()
@@ -221,9 +332,14 @@ fn set_leaf_stage3(
 ) -> Vec<InteriorNode> {
     unimplemented!()
 }
+*/
 
 #[cfg(test)]
 mod tests {
+    use rand::RngExt;
+
+    use crate::test_util::compute_root;
+
     use super::*;
 
     // ==================== Bitstring::new ====================
@@ -489,5 +605,49 @@ mod tests {
                 "bits beyond bits_len should be zero"
             );
         }
+    }
+
+    #[test]
+    fn insertion() {
+        let mut rng = rand::rng();
+
+        let mut tree = BTreeMap::<Prefix, InteriorNode>::new();
+        let leaves: Vec<([u8; 32], [u8; 32])> =
+            (0..100).map(|_| (rng.random(), rng.random())).collect();
+
+        // Insert all the leaves
+        for (key, value) in leaves.iter().cloned() {
+            // Do stage1 and fetch the nodes
+            let to_fetch = set_leaf_stage1(key);
+            let stage1_nodes = to_fetch
+                .into_iter()
+                .filter_map(|prefix| tree.get(&prefix).cloned().map(|node| (prefix, node)))
+                .collect();
+
+            // Do stage2 and fetch the nodes and combine it with the stage1 nodes
+            let to_fetch = set_leaf_stage2(key, &stage1_nodes);
+            let stage2_nodes = to_fetch
+                .into_iter()
+                .filter_map(|prefix| tree.get(&prefix).cloned().map(|node| (prefix, node)))
+                .collect::<BTreeMap<_, _>>();
+            let mut combined = stage1_nodes.into_iter().chain(stage2_nodes).collect();
+
+            // Do stage3 and update the tree
+            let new_nodes = set_leaf_stage3(key, value, &mut combined);
+            new_nodes.into_iter().for_each(|(prefix, node)| {
+                tree.insert(prefix, node);
+            });
+        }
+
+        // Now figure out what the root of the tree is. It should be the entry with the smallest prefix
+        let (_, root) = tree
+            .iter()
+            .min_by_key(|(prefix, _)| prefix.bits_len)
+            .unwrap();
+
+        // Compute the same tree root hash via the reference compute_root
+        let expected_root_hash = compute_root(&leaves);
+
+        assert_eq!(root.hash, expected_root_hash);
     }
 }

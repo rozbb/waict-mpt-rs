@@ -3,9 +3,20 @@ use serde_with::{base64::Base64, serde_as};
 
 use crate::{Hash, InteriorNode, Prefix, leaf_to_interior};
 
+pub(crate) fn compute_root(nodes: &[([u8; 32], [u8; 32])]) -> Hash {
+    let nodes = nodes
+        .iter()
+        .map(|(key, value)| leaf_to_interior(*key, *value))
+        .collect();
+    compute_inclusion_proof_and_root(0, nodes).1
+}
+
 /// Returns the inclusion proof of a node at the given index in the list of nodes, as well as the
 /// root hash of the tree
-fn inclusion_proof(idx: usize, mut nodes: Vec<(Prefix, InteriorNode)>) -> (Vec<u8>, Hash) {
+pub(crate) fn compute_inclusion_proof_and_root(
+    idx: usize,
+    mut nodes: Vec<(Prefix, InteriorNode)>,
+) -> (Vec<u8>, Hash) {
     assert!(!nodes.is_empty(), "Cannot prove inclusion in an empty list");
     assert!(idx < nodes.len(), "Index out of bounds");
 
@@ -27,13 +38,10 @@ fn inclusion_proof(idx: usize, mut nodes: Vec<(Prefix, InteriorNode)>) -> (Vec<u
     }
 
     // Merge ni and nj
-    let new_node = crate::compute_parent(
+    let (new_prefix, new_node) = crate::compute_parent(
         &nodes[max_similarity_winner.1],
         &nodes[max_similarity_winner.2],
     );
-    let new_prefix = nodes[max_similarity_winner.1]
-        .0
-        .common_prefix(&nodes[max_similarity_winner.2].0);
 
     // Build the proof segment
     let proof_segment = if idx == max_similarity_winner.1 || idx == max_similarity_winner.2 {
@@ -66,7 +74,7 @@ fn inclusion_proof(idx: usize, mut nodes: Vec<(Prefix, InteriorNode)>) -> (Vec<u
     };
 
     // Recurse and prepend the proof segment
-    let (rest_proof, root) = inclusion_proof(new_idx, nodes);
+    let (rest_proof, root) = compute_inclusion_proof_and_root(new_idx, nodes);
     ([proof_segment, rest_proof].concat(), root)
 }
 
@@ -115,7 +123,8 @@ fn test_inclusion_kats() {
             .iter()
             .map(|leaf| leaf_to_interior(leaf.key, leaf.value))
             .collect();
-        let (proof, root) = inclusion_proof(kat.target_index, leaves_as_interior_nodes);
+        let (proof, root) =
+            compute_inclusion_proof_and_root(kat.target_index, leaves_as_interior_nodes);
 
         assert_eq!(proof, kat.proof);
         assert_eq!(root, kat.root);
