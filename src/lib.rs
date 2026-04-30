@@ -60,16 +60,16 @@ impl Bitstring {
             "Cannot compute similarity of two equal full-length bitstrings"
         );
 
-        let max_bits_len = core::cmp::max(self.bits_len, other.bits_len);
-        let max_bytes_len = max_bits_len / 8;
+        let min_bits_len = core::cmp::min(self.bits_len, other.bits_len);
+        let min_bytes_len = min_bits_len / 8;
 
         // First compute the similarity of the leading full bytes
         let mut similarity = 0;
         for (b1, b2) in self
             .bits
             .iter()
-            .take(max_bytes_len)
-            .zip(other.bits.iter().take(max_bytes_len))
+            .take(min_bytes_len)
+            .zip(other.bits.iter().take(min_bytes_len))
         {
             // We count leading zeros because we index bits from MSB to LSB
             let byte_sim = (b1 ^ b2).leading_zeros();
@@ -82,12 +82,12 @@ impl Bitstring {
         }
 
         // Now compute the similarity of the first non-full byte, if there is one
-        if max_bytes_len == 32 {
+        if min_bytes_len == 32 {
             return similarity as u8;
         }
         // XOR the two bytes and return min(leadingZeros, numBitsBeingCompared)
-        let num_bits_to_compare = max_bits_len - 8 * max_bytes_len;
-        let xor = self.bits[max_bytes_len] ^ other.bits[max_bytes_len];
+        let num_bits_to_compare = min_bits_len - 8 * min_bytes_len;
+        let xor = self.bits[min_bytes_len] ^ other.bits[min_bytes_len];
         let last_bits_similarity = core::cmp::min(xor.leading_zeros(), num_bits_to_compare as u32);
         similarity += last_bits_similarity;
 
@@ -119,15 +119,15 @@ impl Bitstring {
 
 impl core::cmp::PartialOrd for Bitstring {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        // If the lengths are different, the shorter one is lexicographically smaller
-        let len_cmp = self.bits_len.cmp(&other.bits_len);
-        if len_cmp != std::cmp::Ordering::Equal {
-            return Some(len_cmp);
+        // Lexicographic ordering on possibly different-length bitstrings
+        // Compare the bytes first
+        let byte_cmp = self.bits.cmp(&other.bits);
+        // If they are not equal, return the result
+        if byte_cmp != std::cmp::Ordering::Equal {
+            return Some(byte_cmp);
         }
-        // Otherwise compare the bits
-        // This uses the invariant because it means that if the first n bits are equal,
-        // then the remaining bits are all 0, so this will return Equal
-        Some(self.bits.cmp(&other.bits))
+        // If all bytes are equal, the shorter one is lexicographically smaller
+        Some(self.bits_len.cmp(&other.bits_len))
     }
 }
 
@@ -327,9 +327,12 @@ mod tests {
 
     #[test]
     fn ord_shorter_is_less() {
-        let a = Bitstring::new([0xFF; 32], 3);
+        let a = Bitstring::new([0x00; 32], 3);
         let b = Bitstring::new([0x00; 32], 5);
-        assert!(a < b, "shorter bitstring should be less regardless of bits");
+        assert!(
+            a < b,
+            "shorter bitstring should be less when bytes are equal"
+        );
     }
 
     #[test]
@@ -407,8 +410,8 @@ mod tests {
     fn similarity_different_lengths() {
         let a = Bitstring::new([0; 32], 3);
         let b = Bitstring::new([0; 32], 7);
-        // Both are all zeros, so all bits match up to max_bits_len = 7
-        assert_eq!(a.similarity(&b), 7);
+        // Both are all zeros, so all bits match up to min_bits_len = 3
+        assert_eq!(a.similarity(&b), 3);
     }
 
     #[test]
