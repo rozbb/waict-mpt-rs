@@ -190,6 +190,7 @@ pub(crate) fn compute_parent(
 
     let hash = Sha256::new()
         .chain_update([0x01, prefix_len])
+        .chain_update(prefix.bits)
         .chain_update(child_hashes.0)
         .chain_update(child_hashes.1)
         .finalize()
