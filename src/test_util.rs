@@ -3,17 +3,22 @@ use serde_with::{base64::Base64, serde_as};
 
 use crate::{Hash, InteriorNode, Prefix, leaf_to_interior};
 
-pub(crate) fn compute_root(nodes: &[([u8; 32], [u8; 32])]) -> Hash {
-    let nodes = nodes
+/// Returns the root of the tree whose leaves and values are given by `keys_and_values`.  This is a
+/// Rust translation of the spec's pseudocode. It is NOT efficient.  It is only used as a reference
+/// for our optimized algorithms.
+pub(crate) fn reference_root(keys_and_values: &[([u8; 32], [u8; 32])]) -> Hash {
+    // Convert to interior nodes and then just call reference_inclusion_proof_and_root
+    let nodes = keys_and_values
         .iter()
         .map(|(key, value)| leaf_to_interior(*key, *value))
         .collect();
-    compute_inclusion_proof_and_root(0, nodes).1
+    reference_inclusion_proof_and_root(0, nodes).1
 }
 
 /// Returns the inclusion proof of a node at the given index in the list of nodes, as well as the
-/// root hash of the tree
-pub(crate) fn compute_inclusion_proof_and_root(
+/// root hash of the tree. This is a Rust translation of the spec's pseudocode. It is NOT efficient.
+/// It is only used as a reference for our optimized algorithms
+pub(crate) fn reference_inclusion_proof_and_root(
     idx: usize,
     mut nodes: Vec<(Prefix, InteriorNode)>,
 ) -> (Vec<u8>, Hash) {
@@ -74,7 +79,7 @@ pub(crate) fn compute_inclusion_proof_and_root(
     };
 
     // Recurse and prepend the proof segment
-    let (rest_proof, root) = compute_inclusion_proof_and_root(new_idx, nodes);
+    let (rest_proof, root) = reference_inclusion_proof_and_root(new_idx, nodes);
     ([proof_segment, rest_proof].concat(), root)
 }
 
@@ -124,7 +129,7 @@ fn test_inclusion_kats() {
             .map(|leaf| leaf_to_interior(leaf.key, leaf.value))
             .collect();
         let (proof, root) =
-            compute_inclusion_proof_and_root(kat.target_index, leaves_as_interior_nodes);
+            reference_inclusion_proof_and_root(kat.target_index, leaves_as_interior_nodes);
 
         assert_eq!(proof, kat.proof);
         assert_eq!(root, kat.root);

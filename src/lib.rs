@@ -8,7 +8,7 @@ mod test_util;
 type Hash = [u8; 32];
 
 /// A bit string of up to 256 bits
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 struct Bitstring {
     // Invariant: every bit after bits_len is 0. This invariant is what makes PartialEq a well-formed
     // equality relation.
@@ -95,6 +95,9 @@ impl Bitstring {
     }
 
     /// Computes the common prefix bitstring of this bitstring and another
+    ///
+    /// # Panics
+    /// Panics if `self.bits = other.bits` and `self.bits_len = other.bits_len = 256`.
     fn common_prefix(&self, other: &Bitstring) -> Bitstring {
         let prefix_bitlen = self.similarity(other) as usize;
         let prefix_bytelen = prefix_bitlen / 8;
@@ -117,7 +120,12 @@ impl Bitstring {
     }
 
     fn is_prefix_of(&self, other: &Bitstring) -> bool {
-        self.common_prefix(other) == *self
+        // We can't run common_prefix on full-length equal bitstrings, so we break into cases
+        if self != other {
+            self.common_prefix(other) == *self
+        } else {
+            true
+        }
     }
 }
 
@@ -144,7 +152,7 @@ impl core::cmp::Ord for Bitstring {
 
 pub type Prefix = Bitstring;
 
-#[derive(Clone, Debug)]
+#[derive(Copy, Clone, Debug)]
 struct InteriorNode {
     /// The tree hash up to this node
     hash: Hash,
@@ -192,9 +200,9 @@ pub(crate) fn compute_parent(
         (right_node.hash, left_node.hash)
     };
     let child_prefixes = if left_prefix < right_prefix {
-        (left_prefix.clone(), right_prefix.clone())
+        (*left_prefix, *right_prefix)
     } else {
-        (right_prefix.clone(), left_prefix.clone())
+        (*right_prefix, *left_prefix)
     };
 
     let hash = Sha256::new()
@@ -234,15 +242,15 @@ fn set_leaf_stage2(
             if let Some(children) = node.children.as_ref() {
                 // If one of the children is on the direct path, the other child is on the copath
                 if children.0.is_prefix_of(&key) {
-                    vec![children.1.clone()]
+                    vec![children.1]
                 } else if children.1.is_prefix_of(&key) {
-                    vec![children.0.clone()]
+                    vec![children.0]
                 } else {
                     // If neither child is on the direct path, then these are the last nodes that
                     // we'll need for insertion. They will both be on the copath: one will be the
                     // sibling of our inserted node, and the other will be the sibling of the parent
                     // we create.
-                    vec![children.0.clone(), children.1.clone()]
+                    vec![children.0, children.1]
                 }
             } else {
                 vec![]
@@ -273,54 +281,48 @@ fn set_leaf_stage3(
     }
 
     // Otherwise, first find the nearest neighbor to node out of all the provided prefixes, by similarity
-    let nearest_neighbor_prefix = all_results
+    let nearest_neighbor_prefix = *all_results
         .keys()
         .max_by_key(|&p| p.similarity(&prefix))
-        .unwrap()
-        .clone();
+        .unwrap();
 
-    let nearest_neighbor = all_results.get(&nearest_neighbor_prefix).unwrap().clone();
+    let nearest_neighbor = *all_results.get(&nearest_neighbor_prefix).unwrap();
 
     // Now merge the node with its nearest neighbor
     let (parent_prefix, parent_node) = compute_parent(
-        &(prefix.clone(), node.clone()),
-        &(nearest_neighbor_prefix.clone(), nearest_neighbor),
+        &(prefix, node),
+        &(nearest_neighbor_prefix, nearest_neighbor),
     );
     // Add the new node to our return value
-    ret.insert(parent_prefix.clone(), parent_node.clone());
+    ret.insert(parent_prefix, parent_node);
     // Also insert the leaf and parent into the results map so ancestor recomputation can find them
-    all_results.insert(parent_prefix.clone(), parent_node);
+    all_results.insert(parent_prefix, parent_node);
     all_results.insert(prefix, node);
 
     // Update the direct path nodes to the new parent
     // For each truncation of the new node's prefix, see if that node exists. If so, we need to
     // recompute the hash
-    let mut child_replacement: Option<(Prefix, Prefix)> =
-        Some((nearest_neighbor_prefix, parent_prefix.clone()));
     for i in (0..parent_prefix.bits_len).rev() {
         let candidate_ancestor_prefix = Prefix::new(parent_prefix.bits, i);
         if let Some(candidate_ancestor) = all_results.get_mut(&candidate_ancestor_prefix) {
             // Get the children and recompute this ancestor
             let mut children_prefixes = candidate_ancestor
                 .children
-                .clone()
                 .expect("ancestors must have children");
 
-            // If we need to replace a child pointer (nearest_neighbor -> parent), do it
-            if let Some((ref old_child, ref new_child)) = child_replacement {
-                if children_prefixes.0 == *old_child {
-                    children_prefixes.0 = new_child.clone();
-                } else if children_prefixes.1 == *old_child {
-                    children_prefixes.1 = new_child.clone();
-                }
-                child_replacement = None;
+            // When we find the nearest neighbor's parent, we need to update its child pointer to
+            // point to the new parent
+            if children_prefixes.0 == nearest_neighbor_prefix {
+                children_prefixes.0 = parent_prefix;
+            } else if &children_prefixes.1 == &nearest_neighbor_prefix {
+                children_prefixes.1 = parent_prefix;
             }
 
             // The children are guaranteed to be in the all_results map because they are on the
-            // copath to the key
+            // copath to the key or inserted in previous steps
             let children = (
-                all_results.get(&children_prefixes.0).unwrap().clone(),
-                all_results.get(&children_prefixes.1).unwrap().clone(),
+                *all_results.get(&children_prefixes.0).unwrap(),
+                *all_results.get(&children_prefixes.1).unwrap(),
             );
 
             // Recompute the ancestor with the new children values (one of them has an updated hash)
@@ -330,23 +332,73 @@ fn set_leaf_stage3(
             );
 
             // Add this updated ancestor to the return map
-            ret.insert(
-                candidate_ancestor_prefix.clone(),
-                new_candidate_ancestor.clone(),
-            );
+            ret.insert(candidate_ancestor_prefix, new_candidate_ancestor);
             // Also update our working map with the new value
-            all_results.insert(candidate_ancestor_prefix.clone(), new_candidate_ancestor);
+            all_results.insert(candidate_ancestor_prefix, new_candidate_ancestor);
         }
     }
 
     ret
 }
 
+/// Returns the inclusion proof for the given key. `all_results` must be the `all_results` input
+/// after calling `set_leaf_stage3`.
+fn compute_inclusion_proof(
+    key: [u8; 32],
+    root: (Prefix, InteriorNode),
+    all_results: &BTreeMap<Prefix, InteriorNode>,
+) -> Vec<u8> {
+    let key = Prefix::new(key, 256);
+    let mut proof_segments = Vec::new();
+
+    let mut cur_node = root;
+    while cur_node.0 != key {
+        let children = cur_node
+            .1
+            .children
+            .expect("non-leaf node must have children");
+
+        let is_left = children.0.is_prefix_of(&key);
+
+        // Get and order the children on the direct path and copath
+        let (directpath_node_prefix, copath_node_prefix) = if is_left {
+            (children.0, children.1)
+        } else {
+            (children.1, children.0)
+        };
+        let copath_node = all_results
+            .get(&copath_node_prefix)
+            .expect("all_results must have the whole copath");
+        let directpath_node = all_results
+            .get(&directpath_node_prefix)
+            .expect("all_results must have the whole copath");
+
+        // Append this data to proof segments
+        let sibling_hash = copath_node.hash;
+        // We can cast to u8 because the current node is not a leaf
+        proof_segments.push((is_left, cur_node.0.bits_len as u8, sibling_hash));
+
+        // Go down one level
+        cur_node = (directpath_node_prefix, *directpath_node);
+    }
+
+    // Concat proof segments in reverse order
+    proof_segments.reverse();
+    let mut proof = Vec::new();
+    for (is_left, bits_len, sibling_hash) in proof_segments {
+        // Each segment is is_left || bits_len || sibling_hash
+        proof.extend_from_slice(&[is_left as u8, bits_len]);
+        proof.extend_from_slice(&sibling_hash);
+    }
+
+    proof
+}
+
 #[cfg(test)]
 mod tests {
     use rand::RngExt;
 
-    use crate::test_util::compute_root;
+    use crate::test_util::{reference_inclusion_proof_and_root, reference_root};
 
     use super::*;
 
@@ -615,53 +667,84 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct InMemoryTree(BTreeMap<Prefix, InteriorNode>);
+
+    impl InMemoryTree {
+        /// Returns the nodes for the given keys, if they exist
+        fn batch_get(
+            &self,
+            keys: impl IntoIterator<Item = Prefix>,
+        ) -> BTreeMap<Prefix, InteriorNode> {
+            keys.into_iter()
+                .filter_map(|prefix| self.0.get(&prefix).cloned().map(|node| (prefix, node)))
+                .collect()
+        }
+
+        /// Returns the root node of the tree, if it exists (i.e., if the tree is nonempty)
+        fn root(&self) -> Option<(Prefix, InteriorNode)> {
+            self.0
+                .iter()
+                .min_by_key(|(p, _)| p.bits_len)
+                .map(|(p, n)| (*p, *n))
+        }
+
+        fn insert_and_prove_inclusion(&mut self, key: [u8; 32], value: [u8; 32]) -> Vec<u8> {
+            // Do stage1 and fetch the nodes
+            let to_fetch = set_leaf_stage1(key);
+            let stage1_nodes: BTreeMap<_, _> = self.batch_get(to_fetch);
+
+            // Do stage2 and fetch the nodes and combine it with the stage1 nodes
+            let to_fetch = set_leaf_stage2(key, &stage1_nodes);
+            let stage2_nodes = self.batch_get(to_fetch);
+            let mut combined_nodes: BTreeMap<_, _> =
+                stage1_nodes.into_iter().chain(stage2_nodes).collect();
+
+            // Do stage3 and update the tree
+            let root = self.root();
+            let new_nodes = set_leaf_stage3(key, value, root, &mut combined_nodes);
+            new_nodes.into_iter().for_each(|(prefix, node)| {
+                self.0.insert(prefix, node);
+            });
+
+            let new_root = self.root().unwrap();
+            compute_inclusion_proof(key, new_root, &combined_nodes)
+        }
+    }
+
     #[test]
     fn insertion() {
         let mut rng = rand::rng();
 
-        let mut tree = BTreeMap::<Prefix, InteriorNode>::new();
+        let mut tree = InMemoryTree::default();
         let leaves: Vec<([u8; 32], [u8; 32])> =
             (0..100).map(|_| (rng.random(), rng.random())).collect();
 
-        // Insert all the leaves
-        for (key, value) in leaves.iter().cloned() {
-            // Do stage1 and fetch the nodes
-            let to_fetch = set_leaf_stage1(key);
-            let stage1_nodes: BTreeMap<_, _> = to_fetch
-                .into_iter()
-                .filter_map(|prefix| tree.get(&prefix).cloned().map(|node| (prefix, node)))
-                .collect();
-
-            // Do stage2 and fetch the nodes and combine it with the stage1 nodes
-            let to_fetch = set_leaf_stage2(key, &stage1_nodes);
-            let stage2_nodes = to_fetch
-                .into_iter()
-                .filter_map(|prefix| tree.get(&prefix).cloned().map(|node| (prefix, node)))
-                .collect::<BTreeMap<_, _>>();
-            let mut combined: BTreeMap<_, _> =
-                stage1_nodes.into_iter().chain(stage2_nodes).collect();
-            // Get the root for stage3
-            let root = tree
-                .iter()
-                .min_by_key(|(p, _)| p.bits_len)
-                .map(|(p, n)| (p.clone(), n.clone()));
-
-            // Do stage3 and update the tree
-            let new_nodes = set_leaf_stage3(key, value, root, &mut combined);
-            new_nodes.into_iter().for_each(|(prefix, node)| {
-                tree.insert(prefix, node);
-            });
-        }
-
-        // Now figure out what the root of the tree is. It should be the entry with the smallest prefix
-        let (_, root) = tree
+        // Insert all the leaves one by one and collect their inclusion proofs
+        let inclusion_proofs = leaves
             .iter()
-            .min_by_key(|(prefix, _)| prefix.bits_len)
-            .unwrap();
+            .cloned()
+            .map(|(key, value)| tree.insert_and_prove_inclusion(key, value))
+            .collect::<Vec<_>>();
+        let root = tree.root();
 
         // Compute the same tree root hash via the reference compute_root
-        let expected_root_hash = compute_root(&leaves);
+        let expected_root_hash = reference_root(&leaves);
+        assert_eq!(root.unwrap().1.hash, expected_root_hash);
 
-        assert_eq!(root.hash, expected_root_hash);
+        // Now compare 10 random inclusion proofs
+        let leaves_as_interior_nodes: Vec<(Prefix, InteriorNode)> = leaves
+            .iter()
+            .map(|leaf| leaf_to_interior(leaf.0, leaf.1))
+            .collect();
+        for _ in 0..10 {
+            let i = rng.random_range(0..leaves.len());
+            let computed_proof = inclusion_proofs[i].clone();
+            let (expected_proof, expected_root_hash) =
+                reference_inclusion_proof_and_root(i, leaves_as_interior_nodes.clone());
+
+            assert_eq!(root.unwrap().1.hash, expected_root_hash);
+            assert_eq!(computed_proof, expected_proof);
+        }
     }
 }
