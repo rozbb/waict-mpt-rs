@@ -214,47 +214,62 @@ pub(crate) fn compute_parent(
     )
 }
 
-/// Given a key, returns all the prefixes of it
+/// Stage 1: Grab all the nodes on the tree that are on the direct path from the key to the root
 fn set_leaf_stage1(key: [u8; 32]) -> BTreeSet<Prefix> {
+    // The direct path is all the prefixes of the key
     (0..256).map(|i| Bitstring::new(key, i)).collect()
 }
 
-// Given a key and the results from stage 1, returns the prefixes that need to be fetched
+// Stage 2: Grab all the nodes on the tree that are on the copath from the key to the root. These
+// are necessary to recompute hashes. `stage1_result` is the set of nodes that were requested by
+// `set_leaf_stage1`.
 fn set_leaf_stage2(
     key: [u8; 32],
     stage1_result: &BTreeMap<Prefix, InteriorNode>,
 ) -> BTreeSet<Prefix> {
-    // The results from stage 1 are the direct path prefixes. We need the copath prefixes as well,
-    // though
     let key = Bitstring::new(key, 256);
     stage1_result
         .values()
-        .filter_map(|node| {
+        .flat_map(|node| {
             if let Some(children) = node.children.as_ref() {
-                // Pick the child that's not on the direct path
+                // If one of the children is on the direct path, the other child is on the copath
                 if children.0.is_prefix_of(&key) {
-                    Some(children.1.clone())
+                    vec![children.1.clone()]
+                } else if children.1.is_prefix_of(&key) {
+                    vec![children.0.clone()]
                 } else {
-                    Some(children.0.clone())
+                    // If neither child is on the direct path, then these are the last nodes that
+                    // we'll need for insertion. They will both be on the copath: one will be the
+                    // sibling of our inserted node, and the other will be the sibling of the parent
+                    // we create.
+                    vec![children.0.clone(), children.1.clone()]
                 }
             } else {
-                None
+                vec![]
             }
         })
         .collect()
 }
 
-// Returns the interior nodes that need to be updated
+// Returns the interior nodes that need to be updated. `root` is the root of the tree (`None` if the
+// tree is empty), and `all_results` is the combined map of all the entries fetched after stage1 and
+// stage2
 fn set_leaf_stage3(
     key: [u8; 32],
     value: [u8; 32],
+    root: Option<(Prefix, InteriorNode)>,
     all_results: &mut BTreeMap<Prefix, InteriorNode>,
 ) -> BTreeMap<Prefix, InteriorNode> {
     let (prefix, node) = leaf_to_interior(key, value);
+    root.map(|(p, n)| all_results.insert(p, n));
 
-    // Base case: if there are no results, just return the node to insert
+    // Our output
+    let mut ret = BTreeMap::new();
+    ret.insert(prefix.clone(), node.clone());
+
+    // Base case: if there are no results, the tree is empty, so just return the node to insert
     if all_results.is_empty() {
-        return BTreeMap::from([(prefix, node)]);
+        return ret;
     }
 
     // Otherwise, first find the nearest neighbor to node out of all the provided prefixes, by similarity
@@ -268,23 +283,39 @@ fn set_leaf_stage3(
 
     // Now merge the node with its nearest neighbor
     let (parent_prefix, parent_node) = compute_parent(
-        &(prefix, node),
-        &(nearest_neighbor_prefix, nearest_neighbor),
+        &(prefix.clone(), node.clone()),
+        &(nearest_neighbor_prefix.clone(), nearest_neighbor),
     );
-    let mut ret = BTreeMap::new();
-    ret.insert(parent_prefix.clone(), parent_node);
+    // Add the new node to our return value
+    ret.insert(parent_prefix.clone(), parent_node.clone());
+    // Also insert the leaf and parent into the results map so ancestor recomputation can find them
+    all_results.insert(parent_prefix.clone(), parent_node);
+    all_results.insert(prefix, node);
 
     // Update the direct path nodes to the new parent
     // For each truncation of the new node's prefix, see if that node exists. If so, we need to
     // recompute the hash
+    let mut child_replacement: Option<(Prefix, Prefix)> =
+        Some((nearest_neighbor_prefix, parent_prefix.clone()));
     for i in (0..parent_prefix.bits_len).rev() {
         let candidate_ancestor_prefix = Prefix::new(parent_prefix.bits, i);
         if let Some(candidate_ancestor) = all_results.get_mut(&candidate_ancestor_prefix) {
             // Get the children and recompute this ancestor
-            let children_prefixes = candidate_ancestor
+            let mut children_prefixes = candidate_ancestor
                 .children
                 .clone()
                 .expect("ancestors must have children");
+
+            // If we need to replace a child pointer (nearest_neighbor -> parent), do it
+            if let Some((ref old_child, ref new_child)) = child_replacement {
+                if children_prefixes.0 == *old_child {
+                    children_prefixes.0 = new_child.clone();
+                } else if children_prefixes.1 == *old_child {
+                    children_prefixes.1 = new_child.clone();
+                }
+                child_replacement = None;
+            }
+
             // The children are guaranteed to be in the all_results map because they are on the
             // copath to the key
             let children = (
@@ -310,29 +341,6 @@ fn set_leaf_stage3(
 
     ret
 }
-
-/*
-/// Returns all prefixes of all key that need to be fetched, i.e., the direct paths
-fn set_leaf_stage1(keys: BTreeSet<[u8; 32]>) -> BTreeSet<Prefix> {
-    unimplemented!()
-}
-
-// Returns more prefixes to fetch
-fn set_leaf_stage2(
-    keys: BTreeSet<[u8; 32]>,
-    stage1_result: BTreeMap<Prefix, InteriorNode>,
-) -> BTreeSet<Prefix> {
-    unimplemented!()
-}
-
-/// Returns a list of InteriorNodes that need to be updated in the tree
-fn set_leaf_stage3(
-    key_values: ([u8; 32], [u8; 32]),
-    stage1_2_results: BTreeMap<Prefix, InteriorNode>,
-) -> Vec<InteriorNode> {
-    unimplemented!()
-}
-*/
 
 #[cfg(test)]
 mod tests {
@@ -619,7 +627,7 @@ mod tests {
         for (key, value) in leaves.iter().cloned() {
             // Do stage1 and fetch the nodes
             let to_fetch = set_leaf_stage1(key);
-            let stage1_nodes = to_fetch
+            let stage1_nodes: BTreeMap<_, _> = to_fetch
                 .into_iter()
                 .filter_map(|prefix| tree.get(&prefix).cloned().map(|node| (prefix, node)))
                 .collect();
@@ -630,10 +638,16 @@ mod tests {
                 .into_iter()
                 .filter_map(|prefix| tree.get(&prefix).cloned().map(|node| (prefix, node)))
                 .collect::<BTreeMap<_, _>>();
-            let mut combined = stage1_nodes.into_iter().chain(stage2_nodes).collect();
+            let mut combined: BTreeMap<_, _> =
+                stage1_nodes.into_iter().chain(stage2_nodes).collect();
+            // Get the root for stage3
+            let root = tree
+                .iter()
+                .min_by_key(|(p, _)| p.bits_len)
+                .map(|(p, n)| (p.clone(), n.clone()));
 
             // Do stage3 and update the tree
-            let new_nodes = set_leaf_stage3(key, value, &mut combined);
+            let new_nodes = set_leaf_stage3(key, value, root, &mut combined);
             new_nodes.into_iter().for_each(|(prefix, node)| {
                 tree.insert(prefix, node);
             });
