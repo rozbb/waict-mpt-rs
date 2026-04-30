@@ -689,7 +689,8 @@ mod tests {
                 .map(|(p, n)| (*p, *n))
         }
 
-        fn insert_and_prove_inclusion(&mut self, key: [u8; 32], value: [u8; 32]) -> Vec<u8> {
+        /// Inserts the given key-value pair and returns the resulting root and inclusion proof
+        fn insert(&mut self, key: [u8; 32], value: [u8; 32]) -> (Hash, Vec<u8>) {
             // Do stage1 and fetch the nodes
             let to_fetch = set_leaf_stage1(key);
             let stage1_nodes: BTreeMap<_, _> = self.batch_get(to_fetch);
@@ -707,8 +708,10 @@ mod tests {
                 self.0.insert(prefix, node);
             });
 
+            // Return the new root hash and inclusion proof
             let new_root = self.root().unwrap();
-            compute_inclusion_proof(key, new_root, &combined_nodes)
+            let proof = compute_inclusion_proof(key, new_root, &combined_nodes);
+            (new_root.1.hash, proof)
         }
     }
 
@@ -721,10 +724,10 @@ mod tests {
             (0..100).map(|_| (rng.random(), rng.random())).collect();
 
         // Insert all the leaves one by one and collect their inclusion proofs
-        let inclusion_proofs = leaves
+        let roots_and_proofs = leaves
             .iter()
             .cloned()
-            .map(|(key, value)| tree.insert_and_prove_inclusion(key, value))
+            .map(|(key, value)| tree.insert(key, value))
             .collect::<Vec<_>>();
         let root = tree.root();
 
@@ -739,11 +742,11 @@ mod tests {
             .collect();
         for _ in 0..10 {
             let i = rng.random_range(0..leaves.len());
-            let computed_proof = inclusion_proofs[i].clone();
+            let (computed_root_hash, computed_proof) = roots_and_proofs[i].clone();
             let (expected_proof, expected_root_hash) =
-                reference_inclusion_proof_and_root(i, leaves_as_interior_nodes.clone());
+                reference_inclusion_proof_and_root(i, leaves_as_interior_nodes[..=i].to_vec());
 
-            assert_eq!(root.unwrap().1.hash, expected_root_hash);
+            assert_eq!(computed_root_hash, expected_root_hash);
             assert_eq!(computed_proof, expected_proof);
         }
     }
