@@ -181,23 +181,27 @@ pub(crate) fn leaf_to_interior(key: [u8; 32], value: [u8; 32]) -> (Prefix, Inter
 /// # Panics
 /// Panics if one node is a prefix of the other, or they are equal
 pub(crate) fn compute_parent(
-    (left_prefix, left_node): &(Prefix, InteriorNode),
-    (right_prefix, right_node): &(Prefix, InteriorNode),
+    (left_prefix, left_node_hash): &(Prefix, Hash),
+    (right_prefix, right_node_hash): &(Prefix, Hash),
 ) -> (Prefix, InteriorNode) {
     let parent_prefix = left_prefix.common_prefix(right_prefix);
     assert!(
         parent_prefix != *left_prefix && parent_prefix != *right_prefix,
-        "One node is a prefix of the other"
+        "One node is a prefix of the other: {:?} and {:?}. Parent is {:?}",
+        left_prefix,
+        right_prefix,
+        parent_prefix
     );
+
     // We can cast to u8 because it's impossible that the prefix is 256 bits long, since the input
     // nodes would have to be equal
     let prefix_len = parent_prefix.bits_len as u8;
 
     // Sort the children
     let child_hashes = if left_prefix < right_prefix {
-        (left_node.hash, right_node.hash)
+        (left_node_hash, right_node_hash)
     } else {
-        (right_node.hash, left_node.hash)
+        (right_node_hash, left_node_hash)
     };
     let child_prefixes = if left_prefix < right_prefix {
         (*left_prefix, *right_prefix)
@@ -290,8 +294,8 @@ fn set_leaf_stage3(
 
     // Now merge the node with its nearest neighbor
     let (parent_prefix, parent_node) = compute_parent(
-        &(prefix, node),
-        &(nearest_neighbor_prefix, nearest_neighbor),
+        &(prefix, node.hash),
+        &(nearest_neighbor_prefix, nearest_neighbor.hash),
     );
     // Add the new node to our return value
     ret.insert(parent_prefix, parent_node);
@@ -327,8 +331,8 @@ fn set_leaf_stage3(
 
             // Recompute the ancestor with the new children values (one of them has an updated hash)
             let (_, new_candidate_ancestor) = compute_parent(
-                &(children_prefixes.0, children.0),
-                &(children_prefixes.1, children.1),
+                &(children_prefixes.0, children.0.hash),
+                &(children_prefixes.1, children.1.hash),
             );
 
             // Add this updated ancestor to the return map
@@ -392,6 +396,48 @@ fn compute_inclusion_proof(
     }
 
     proof
+}
+
+#[must_use]
+pub fn verify_inclusion_proof(
+    key: [u8; 32],
+    value: [u8; 32],
+    root_hash: Hash,
+    proof: &[u8],
+) -> bool {
+    // Go through the proof, building up the tree as we go
+    let (mut cur_node_prefix, cur_node) = leaf_to_interior(key, value);
+    let mut cur_node_hash = cur_node.hash;
+    for chunk in proof.chunks_exact(2 + 32) {
+        let is_left = chunk[0] != 0;
+        let parent_bits_len = chunk[1];
+        let sibling_hash = chunk[2..34].try_into().unwrap();
+
+        let parent_prefix = Prefix::new(cur_node_prefix.bits, parent_bits_len as usize);
+        // We don't actually need to know the full prefix of the sibling. We just need it to begin
+        // with the parent prefix in order for compute_parent to come up with the right value, and
+        // not be equal to the parent prefix so that it doesn't break compute_parent
+        let dummy_sibling_prefix = Prefix::new(parent_prefix.bits, 256);
+
+        // Sort the children
+        let children = if is_left {
+            (
+                (cur_node_prefix, cur_node_hash),
+                (dummy_sibling_prefix, sibling_hash),
+            )
+        } else {
+            (
+                (dummy_sibling_prefix, sibling_hash),
+                (cur_node_prefix, cur_node_hash),
+            )
+        };
+
+        let parent = compute_parent(&children.0, &children.1);
+        cur_node_hash = parent.1.hash;
+        cur_node_prefix = parent_prefix;
+    }
+
+    cur_node_hash == root_hash
 }
 
 #[cfg(test)]
@@ -748,6 +794,13 @@ mod tests {
 
             assert_eq!(computed_root_hash, expected_root_hash);
             assert_eq!(computed_proof, expected_proof);
+
+            assert!(verify_inclusion_proof(
+                leaves[i].0,
+                leaves[i].1,
+                computed_root_hash,
+                &computed_proof
+            ));
         }
     }
 }

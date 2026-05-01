@@ -43,10 +43,17 @@ pub(crate) fn reference_inclusion_proof_and_root(
     }
 
     // Merge ni and nj
-    let (new_prefix, new_node) = crate::compute_parent(
-        &nodes[max_similarity_winner.1],
-        &nodes[max_similarity_winner.2],
+    let children = (
+        (
+            nodes[max_similarity_winner.1].0,
+            nodes[max_similarity_winner.1].1.hash,
+        ),
+        (
+            nodes[max_similarity_winner.2].0,
+            nodes[max_similarity_winner.2].1.hash,
+        ),
     );
+    let (new_prefix, new_node) = crate::compute_parent(&children.0, &children.1);
 
     // Build the proof segment
     let proof_segment = if idx == max_similarity_winner.1 || idx == max_similarity_winner.2 {
