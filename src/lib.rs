@@ -414,10 +414,16 @@ pub fn verify_inclusion_proof(
         let sibling_hash = chunk[2..34].try_into().unwrap();
 
         let parent_prefix = Prefix::new(cur_node_prefix.bits, parent_bits_len as usize);
-        // We don't actually need to know the full prefix of the sibling. We just need it to begin
-        // with the parent prefix in order for compute_parent to come up with the right value, and
-        // not be equal to the parent prefix so that it doesn't break compute_parent
-        let dummy_sibling_prefix = Prefix::new(parent_prefix.bits, 256);
+        // Construct a dummy sibling that shares the parent prefix but differs at the next bit.
+        // This ensures compute_parent's common_prefix is exactly parent_prefix.
+        let mut sibling_bits = parent_prefix.bits;
+        let byte_idx = parent_bits_len as usize / 8;
+        let bit_idx = parent_bits_len as usize % 8; // 0 = MSB
+        let cur_node_bit = (cur_node_prefix.bits[byte_idx] >> (7 - bit_idx)) & 1;
+        // Sibling branches opposite to current node at this bit
+        let sibling_bit = 1 - cur_node_bit;
+        sibling_bits[byte_idx] |= sibling_bit << (7 - bit_idx);
+        let dummy_sibling_prefix = Prefix::new(sibling_bits, 256);
 
         // Sort the children
         let children = if is_left {
