@@ -953,4 +953,16 @@ mod tests {
         // Ditto the inclusion proof for the final leaf
         assert_eq!(computed_proof, expected_proof);
     }
+
+    // Tests insertion of same key into an empty tree, twice in a row
+    #[test]
+    fn insert_twice() {
+        let mut tree = InMemoryTree::default();
+        let key = [0u8; 32];
+        let value1 = [1u8; 32];
+        let value2 = [2u8; 32];
+
+        tree.insert(key, value1);
+        tree.insert(key, value2);
+    }
 }
