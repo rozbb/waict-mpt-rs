@@ -176,46 +176,68 @@ pub(crate) fn leaf_to_interior(key: [u8; 32], value: [u8; 32]) -> (Prefix, Inter
     (Bitstring::new(key, 256), node)
 }
 
-/// Computes the parent node of two child nodes, as well as the parent's prefix
+/// Comptues the parent hash of two children whose parent has the given prefix. The children are
+/// assumed to be in left-right order.
 ///
 /// # Panics
-/// Panics if one node is a prefix of the other, or they are equal
-pub(crate) fn compute_parent(
-    (left_prefix, left_node_hash): &(Prefix, Hash),
-    (right_prefix, right_node_hash): &(Prefix, Hash),
-) -> (Prefix, InteriorNode) {
-    let parent_prefix = left_prefix.common_prefix(right_prefix);
+/// Panics if `parent_prefix` is a length-256 prefix
+pub(crate) fn compute_parent_hash(
+    left_node_hash: &Hash,
+    right_node_hash: &Hash,
+    parent_prefix: &Prefix,
+) -> Hash {
     assert!(
-        parent_prefix != *left_prefix && parent_prefix != *right_prefix,
-        "One node is a prefix of the other: {:?} and {:?}. Parent is {:?}",
-        left_prefix,
-        right_prefix,
-        parent_prefix
+        parent_prefix.bits_len < 256,
+        "Parent prefix cannot be 256 bits long"
     );
 
     // We can cast to u8 because it's impossible that the prefix is 256 bits long, since the input
     // nodes would have to be equal
-    let prefix_len = parent_prefix.bits_len as u8;
+    let parent_prefix_len = parent_prefix.bits_len as u8;
+
+    Sha256::new()
+        .chain_update([0x01, parent_prefix_len])
+        .chain_update(parent_prefix.bits)
+        .chain_update(left_node_hash)
+        .chain_update(right_node_hash)
+        .finalize()
+        .into()
+}
+
+/// Computes the parent node of two child nodes, as well as the parent's prefix. the children can be
+/// in any order.
+///
+/// # Panics
+/// Panics if one node is a prefix of the other, or they are equal
+pub(crate) fn compute_parent(
+    (prefix1, node_hash1): &(Prefix, Hash),
+    (prefix2, node_hash2): &(Prefix, Hash),
+) -> (Prefix, InteriorNode) {
+    let parent_prefix = prefix1.common_prefix(prefix2);
+    assert!(
+        parent_prefix != *prefix1 && parent_prefix != *prefix2,
+        "One node is a prefix of the other: {:?} and {:?}. Parent is {:?}",
+        prefix1,
+        prefix2,
+        parent_prefix
+    );
 
     // Sort the children
-    let child_hashes = if left_prefix < right_prefix {
-        (left_node_hash, right_node_hash)
+    let child_hashes = if prefix1 < prefix2 {
+        (node_hash1, node_hash2)
     } else {
-        (right_node_hash, left_node_hash)
+        (node_hash2, node_hash1)
     };
-    let child_prefixes = if left_prefix < right_prefix {
-        (*left_prefix, *right_prefix)
+    let child_prefixes = if prefix1 < prefix2 {
+        (*prefix1, *prefix2)
     } else {
-        (*right_prefix, *left_prefix)
+        (*prefix2, *prefix1)
     };
 
-    let hash = Sha256::new()
-        .chain_update([0x01, prefix_len])
-        .chain_update(parent_prefix.bits)
-        .chain_update(child_hashes.0)
-        .chain_update(child_hashes.1)
-        .finalize()
-        .into();
+    // This doesn't panic because parent_prefix is not length-256 because it is computed via
+    // `common_prefix`. And the only case where `common_prefix` wouldn't return a value of strictly
+    // lower length is if one was a prefix of the other. But that case is explicitly forbidden.
+    let hash = compute_parent_hash(child_hashes.0, child_hashes.1, &parent_prefix);
 
     (
         parent_prefix,
@@ -413,33 +435,18 @@ pub fn verify_inclusion_proof(
         let parent_bits_len = chunk[1];
         let sibling_hash = chunk[2..34].try_into().unwrap();
 
-        let parent_prefix = Prefix::new(cur_node_prefix.bits, parent_bits_len as usize);
-        // Construct a dummy sibling that shares the parent prefix but differs at the next bit.
-        // This ensures compute_parent's common_prefix is exactly parent_prefix.
-        let mut sibling_bits = parent_prefix.bits;
-        let byte_idx = parent_bits_len as usize / 8;
-        let bit_idx = parent_bits_len as usize % 8; // 0 = MSB
-        let cur_node_bit = (cur_node_prefix.bits[byte_idx] >> (7 - bit_idx)) & 1;
-        // Sibling branches opposite to current node at this bit
-        let sibling_bit = 1 - cur_node_bit;
-        sibling_bits[byte_idx] |= sibling_bit << (7 - bit_idx);
-        let dummy_sibling_prefix = Prefix::new(sibling_bits, 256);
-
         // Sort the children
-        let children = if is_left {
-            (
-                (cur_node_prefix, cur_node_hash),
-                (dummy_sibling_prefix, sibling_hash),
-            )
+        let children_hashes = if is_left {
+            (cur_node_hash, sibling_hash)
         } else {
-            (
-                (dummy_sibling_prefix, sibling_hash),
-                (cur_node_prefix, cur_node_hash),
-            )
+            (sibling_hash, cur_node_hash)
         };
 
-        let parent = compute_parent(&children.0, &children.1);
-        cur_node_hash = parent.1.hash;
+        // Compute the parent prefix
+        let parent_prefix = Prefix::new(cur_node_prefix.bits, parent_bits_len as usize);
+
+        // We now have everything to compute the hash and prefix of the next parent up the tree
+        cur_node_hash = compute_parent_hash(&children_hashes.0, &children_hashes.1, &parent_prefix);
         cur_node_prefix = parent_prefix;
     }
 
