@@ -3,17 +3,20 @@ use std::path::{Path, PathBuf};
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use rand::RngExt;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 
+use sha2::{Digest, Sha256};
 use waict_merkle_patricia_tree::{
     InteriorNode, Prefix, set_leaf_stage1, set_leaf_stage2, set_leaf_stage3,
 };
 
+/// The number of entries to put into the SQLite database before we start benchmarks
 const PREFILL_COUNT: usize = 250_000;
+/// The size of the batch we measure for batch-insertion benchmarks
 const BATCH_SIZE: usize = 1000;
 
 // ---------------------------------------------------------------------------
-// Prefix <-> 34-byte BLOB encoding
+// Serialization routines
 // ---------------------------------------------------------------------------
 
 /// Serializes a prefix into a SQLite key key
@@ -28,27 +31,45 @@ fn serialize_key(prefix: &Prefix) -> Vec<u8> {
 }
 
 /// Deserializes a SQLite key into a prefix
-fn deserialize_key(blob: &[u8]) -> Prefix {
+fn deserialize_key(blob: &[u8; 34]) -> Prefix {
     let mut bits = [0u8; 32];
     bits.copy_from_slice(&blob[..32]);
     let bits_len = u16::from_be_bytes([blob[32], blob[33]]) as usize;
     Prefix::new(bits, bits_len)
 }
 
-/// Deserializes a SQLite row into an interior node
-fn deserialize_row(
-    hash_blob: &[u8],
-    left: Option<Vec<u8>>,
-    right: Option<Vec<u8>>,
-) -> InteriorNode {
-    let mut hash = [0u8; 32];
-    hash.copy_from_slice(hash_blob);
+/// Deserializes a SQLite row into a prefix and interior node
+fn deserialize_row(row: &Row) -> (Prefix, InteriorNode) {
+    // Extract the data from the row
+    let prefix_blob = row
+        .get::<_, [u8; 34]>(0)
+        .expect("invalid row; missing prefix");
+    let hash = row
+        .get::<_, [u8; 32]>(1)
+        .expect("invalid row; missing hash");
+    let left = row
+        .get::<_, Option<[u8; 34]>>(2)
+        .expect("invalid row; missing left");
+    let right = row
+        .get::<_, Option<[u8; 34]>>(3)
+        .expect("invalid row; missing right");
+
+    // Deserialize the prefix
+    let prefix = {
+        let mut bits = [0u8; 32];
+        bits.copy_from_slice(&prefix_blob[..32]);
+        let bits_len = u16::from_be_bytes([prefix_blob[32], prefix_blob[33]]) as usize;
+        Prefix::new(bits, bits_len)
+    };
+
+    // Deserialize the children
     let children = match (left, right) {
         (Some(l), Some(r)) => Some((deserialize_key(&l), deserialize_key(&r))),
         (None, None) => None,
         _ => panic!("either both children are present or neither"),
     };
-    InteriorNode::new(hash, children)
+
+    (prefix, InteriorNode::new(hash, children))
 }
 
 // ---------------------------------------------------------------------------
@@ -57,10 +78,15 @@ fn deserialize_row(
 
 fn open_db(path: &Path) -> Connection {
     let conn = Connection::open(path).expect("failed to open db");
+    // Same pragmas used in jellyfish-rs: https://github.com/dennisjackson/jellyfish-rs/blob/f40fc240b3c0acbdaca43d8ded67a49297394317/src/mpt/durable_batch.rs#L104
+    // TODO: Decide which of these are necessary
     conn.execute_batch("PRAGMA journal_mode = WAL;").unwrap();
+    conn.execute_batch("PRAGMA fullfsync = 1;").unwrap();
+    conn.execute_batch("PRAGMA synchronous = FULL;").unwrap();
     conn
 }
 
+/// Returns the path to the benchmark cache directory. This directory holds our prefilled database
 fn cache_dir() -> PathBuf {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("target")
@@ -69,6 +95,7 @@ fn cache_dir() -> PathBuf {
     dir
 }
 
+/// Creates the interior_nodes table if it doesn't exist
 fn create_table(conn: &Connection) {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS interior_nodes (
@@ -103,8 +130,8 @@ fn upsert_nodes(conn: &Connection, nodes: &BTreeMap<Prefix, InteriorNode>) {
     tx.commit().unwrap();
 }
 
-/// Max parameters per SQL statement (well under SQLite's 32766 limit).
-const QUERY_CHUNK_SIZE: usize = 10_000;
+/// Max parameters per SQL statement. The limit is 32766 https://sqlite.org/limits.html
+const QUERY_CHUNK_SIZE: usize = 32_000;
 
 /// Batch-fetch rows whose prefix_key is in the given set, using `IN (...)` queries.
 /// Large sets are automatically chunked to stay within SQLite's variable limit.
@@ -130,23 +157,17 @@ fn batch_get(conn: &Connection, prefixes: &BTreeSet<Prefix>) -> BTreeMap<Prefix,
             .map(|v| v as &dyn rusqlite::types::ToSql)
             .collect();
 
-        let rows = stmt
-            .query_map(param_refs.as_slice(), |row| {
-                let prefix_blob: Vec<u8> = row.get(0)?;
-                let hash_blob: Vec<u8> = row.get(1)?;
-                let left_blob: Option<Vec<u8>> = row.get(2)?;
-                let right_blob: Option<Vec<u8>> = row.get(3)?;
-                Ok((prefix_blob, hash_blob, left_blob, right_blob))
-            })
-            .unwrap();
-
-        for row in rows {
-            let (prefix_blob, hash_blob, left_blob, right_blob) = row.unwrap();
-            let prefix = deserialize_key(&prefix_blob);
-            let node = deserialize_row(&hash_blob, left_blob, right_blob);
+        // Make the query and insert all the rows
+        stmt.query_and_then(param_refs.as_slice(), |row| {
+            let (prefix, node) = deserialize_row(row);
             map.insert(prefix, node);
-        }
+            Ok::<(), rusqlite::Error>(())
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
     }
+
     map
 }
 
@@ -177,20 +198,11 @@ fn get_root(conn: &Connection) -> Option<(Prefix, InteriorNode)> {
         .unwrap();
 
     stmt.query_row([], |row| {
-        let prefix_blob: Vec<u8> = row.get(0)?;
-        let hash_blob: Vec<u8> = row.get(1)?;
-        let left_blob: Option<Vec<u8>> = row.get(2)?;
-        let right_blob: Option<Vec<u8>> = row.get(3)?;
-        Ok((prefix_blob, hash_blob, left_blob, right_blob))
+        let (prefix, node) = deserialize_row(row);
+        Ok((prefix, node))
     })
     .optional()
     .unwrap()
-    .map(|(prefix_blob, hash_blob, left_blob, right_blob)| {
-        (
-            deserialize_key(&prefix_blob),
-            deserialize_row(&hash_blob, left_blob, right_blob),
-        )
-    })
 }
 
 /// Insert a batch of key-value pairs into the SQLite-backed tree and flush to disk.
@@ -219,6 +231,18 @@ fn do_batch_insert(conn: &Connection, keys_and_values: &[([u8; 32], [u8; 32])]) 
 // Benchmark
 // ---------------------------------------------------------------------------
 
+/// Generates a key and value. The key is pseudorandom, a deterministic function of key_num. The
+/// value is properly random
+fn gen_key_and_value(rng: &mut impl rand::Rng, key_num: usize) -> ([u8; 32], [u8; 32]) {
+    let key = Sha256::digest((key_num as u64).to_le_bytes());
+    let mut value = [0u8; 32];
+    rng.fill(&mut value);
+    (key.into(), value)
+}
+
+/// The batch size we use for prefilling
+const PREFILL_BATCH: usize = 5000;
+
 /// Build (or load from cache) the prefilled DB. Returns the working DB path.
 fn setup_prefilled_db(work_db: &Path) -> PathBuf {
     let cache = cache_dir();
@@ -239,12 +263,10 @@ fn setup_prefilled_db(work_db: &Path) -> PathBuf {
 
     let mut rng = rand::rng();
 
-    conn.execute_batch("PRAGMA synchronous = OFF;").unwrap();
-    let prefill_batch = 5000;
-    for chunk_start in (0..PREFILL_COUNT).step_by(prefill_batch) {
-        let chunk_end = (chunk_start + prefill_batch).min(PREFILL_COUNT);
+    for chunk_start in (0..PREFILL_COUNT).step_by(PREFILL_BATCH) {
+        let chunk_end = (chunk_start + PREFILL_BATCH).min(PREFILL_COUNT);
         let batch: Vec<([u8; 32], [u8; 32])> = (chunk_start..chunk_end)
-            .map(|_| (rng.random(), rng.random()))
+            .map(|i| gen_key_and_value(&mut rng, i))
             .collect();
         do_batch_insert(&conn, &batch);
         if chunk_start % 50_000 == 0 {
@@ -267,33 +289,51 @@ fn setup_prefilled_db(work_db: &Path) -> PathBuf {
     work_db.to_path_buf()
 }
 
+/// Number of pregenerated batches of random keys to rotate through during the benchmark.
+const NUM_PREGENERATED: usize = 64;
+
+/// Percentage of every batch that is updating an old key
+const PCT_OLD_KEYS: f64 = 0.8;
+
 fn bench_batch_insert(c: &mut Criterion) {
     let mut rng = rand::rng();
 
-    // -- Setup: create or load prefilled DB --
+    // Setup: create or load prefilled DB
     let tmp_dir = tempfile::tempdir().expect("failed to create temp dir");
     let work_db = tmp_dir.path().join("bench.db");
     setup_prefilled_db(&work_db);
     let conn = open_db(&work_db);
-    conn.execute_batch("PRAGMA synchronous = FULL;").unwrap();
 
-    // Pre-generate batches of random keys to rotate through during the benchmark.
-    let num_pregenerated = 64;
-    let pregenerated_batches: Vec<Vec<([u8; 32], [u8; 32])>> = (0..num_pregenerated)
+    // The number of keys right now is PREFILL_COUNT
+    let mut key_ctr = PREFILL_COUNT;
+
+    // We will generate NUM_PREGENERATED batches of BATCH_SIZE keys each
+    let pregenerated_batches: Vec<Vec<([u8; 32], [u8; 32])>> = (0..NUM_PREGENERATED)
         .map(|_| {
             (0..BATCH_SIZE)
-                .map(|_| (rng.random(), rng.random()))
+                .map(|_| {
+                    // Flip a coin. Some pct of the time we will use a key that's already been used
+                    if rng.random::<f64>() < PCT_OLD_KEYS {
+                        let old_key_num = rng.random_range(0..key_ctr);
+                        gen_key_and_value(&mut rng, old_key_num)
+                    } else {
+                        // Otherwise make a new key and update the counter
+                        let new_key_num = key_ctr;
+                        key_ctr += 1;
+                        gen_key_and_value(&mut rng, new_key_num)
+                    }
+                })
                 .collect()
         })
         .collect();
 
-    // -- Benchmark --
+    // Benchmark
     let mut batch_idx = 0usize;
     c.bench_function(
         &format!("batch_insert_{}_into_{}k", BATCH_SIZE, PREFILL_COUNT / 1000),
         |b| {
             b.iter(|| {
-                let batch = &pregenerated_batches[batch_idx % num_pregenerated];
+                let batch = &pregenerated_batches[batch_idx % NUM_PREGENERATED];
                 batch_idx += 1;
                 do_batch_insert(&conn, batch);
             });
