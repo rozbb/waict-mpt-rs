@@ -9,7 +9,7 @@ type Hash = [u8; 32];
 
 /// A bit string of up to 256 bits
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-struct Bitstring {
+pub struct Bitstring {
     // Invariant: every bit after bits_len is 0. This invariant is what makes PartialEq a well-formed
     // equality relation.
     // We count bytes starting at bits[0], and we count bits from most to least significant within
@@ -153,7 +153,7 @@ impl core::cmp::Ord for Bitstring {
 pub type Prefix = Bitstring;
 
 #[derive(Copy, Clone, Debug)]
-struct InteriorNode {
+pub struct InteriorNode {
     /// The tree hash up to this node
     hash: Hash,
     /// The prefixes of the left and right child nodes, if they exist
@@ -249,7 +249,7 @@ pub(crate) fn compute_parent(
 }
 
 /// Stage 1: Grab all the nodes on the tree that are on the direct path from the key to the root
-fn set_leaf_stage1(key: [u8; 32]) -> BTreeSet<Prefix> {
+pub fn single_set_leaf_stage1(key: [u8; 32]) -> BTreeSet<Prefix> {
     // The direct path is all the prefixes of the key
     (0..256).map(|i| Bitstring::new(key, i)).collect()
 }
@@ -257,7 +257,7 @@ fn set_leaf_stage1(key: [u8; 32]) -> BTreeSet<Prefix> {
 // Stage 2: Grab all the nodes on the tree that are on the copath from the key to the root. These
 // are necessary to recompute hashes. `stage1_result` is the set of nodes that were requested by
 // `set_leaf_stage1`.
-fn set_leaf_stage2(
+pub fn single_set_leaf_stage2(
     key: [u8; 32],
     stage1_result: &BTreeMap<Prefix, InteriorNode>,
 ) -> BTreeSet<Prefix> {
@@ -288,7 +288,7 @@ fn set_leaf_stage2(
 // Returns the interior nodes that need to be updated. `root` is the root of the tree (`None` if the
 // tree is empty), and `all_results` is the combined map of all the entries fetched after stage1 and
 // stage2
-fn set_leaf_stage3(
+pub fn single_set_leaf_stage3(
     key: [u8; 32],
     value: [u8; 32],
     root: Option<(Prefix, InteriorNode)>,
@@ -369,7 +369,7 @@ fn set_leaf_stage3(
 
 /// Returns the inclusion proof for the given key. `all_results` must be the `all_results` input
 /// after calling `set_leaf_stage3`.
-fn compute_inclusion_proof(
+pub fn compute_inclusion_proof_after_single_set_leaf_stage3(
     key: [u8; 32],
     root: (Prefix, InteriorNode),
     all_results: &BTreeMap<Prefix, InteriorNode>,
@@ -751,25 +751,29 @@ mod tests {
         /// Inserts the given key-value pair and returns the resulting root and inclusion proof
         fn insert(&mut self, key: [u8; 32], value: [u8; 32]) -> (Hash, Vec<u8>) {
             // Do stage1 and fetch the nodes
-            let to_fetch = set_leaf_stage1(key);
+            let to_fetch = single_set_leaf_stage1(key);
             let stage1_nodes: BTreeMap<_, _> = self.batch_get(to_fetch);
 
             // Do stage2 and fetch the nodes and combine it with the stage1 nodes
-            let to_fetch = set_leaf_stage2(key, &stage1_nodes);
+            let to_fetch = single_set_leaf_stage2(key, &stage1_nodes);
             let stage2_nodes = self.batch_get(to_fetch);
             let mut combined_nodes: BTreeMap<_, _> =
                 stage1_nodes.into_iter().chain(stage2_nodes).collect();
 
             // Do stage3 and update the tree
             let root = self.root();
-            let new_nodes = set_leaf_stage3(key, value, root, &mut combined_nodes);
+            let new_nodes = single_set_leaf_stage3(key, value, root, &mut combined_nodes);
             new_nodes.into_iter().for_each(|(prefix, node)| {
                 self.0.insert(prefix, node);
             });
 
             // Return the new root hash and inclusion proof
             let new_root = self.root().unwrap();
-            let proof = compute_inclusion_proof(key, new_root, &combined_nodes);
+            let proof = compute_inclusion_proof_after_single_set_leaf_stage3(
+                key,
+                new_root,
+                &combined_nodes,
+            );
             (new_root.1.hash, proof)
         }
     }
