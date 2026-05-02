@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use criterion::{Criterion, criterion_group, criterion_main};
+use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use rand::RngExt;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
@@ -289,13 +289,12 @@ fn setup_prefilled_db(work_db: &Path) -> PathBuf {
     work_db.to_path_buf()
 }
 
-/// Number of pregenerated batches of random keys to rotate through during the benchmark.
-const NUM_PREGENERATED: usize = 64;
-
 /// Percentage of every batch that is updating an old key
 const PCT_OLD_KEYS: f64 = 0.8;
 
 fn bench_batch_insert(c: &mut Criterion) {
+    let mut group = c.benchmark_group("My Group");
+
     let mut rng = rand::rng();
 
     // Setup: create or load prefilled DB
@@ -307,13 +306,17 @@ fn bench_batch_insert(c: &mut Criterion) {
     // The number of keys right now is PREFILL_COUNT
     let mut key_ctr = PREFILL_COUNT;
 
-    // We will generate NUM_PREGENERATED batches of BATCH_SIZE keys each
-    let pregenerated_batches: Vec<Vec<([u8; 32], [u8; 32])>> = (0..NUM_PREGENERATED)
-        .map(|_| {
-            (0..BATCH_SIZE)
-                .map(|_| {
-                    // Flip a coin. Some pct of the time we will use a key that's already been used
-                    if rng.random::<f64>() < PCT_OLD_KEYS {
+    // Benchmark
+    let mut batch_input = Vec::with_capacity(BATCH_SIZE);
+    group.throughput(Throughput::Elements(BATCH_SIZE as u64));
+    group.bench_function(
+        &format!("batch_insert_{}_into_{}k", BATCH_SIZE, PREFILL_COUNT / 1000),
+        |b| {
+            b.iter(|| {
+                // Update the input with a fresh batch
+                for i in 0..BATCH_SIZE {
+                    // Some pct of the time we will use a key that's already been used
+                    let (key, value) = if rng.random::<f64>() < PCT_OLD_KEYS {
                         let old_key_num = rng.random_range(0..key_ctr);
                         gen_key_and_value(&mut rng, old_key_num)
                     } else {
@@ -321,21 +324,11 @@ fn bench_batch_insert(c: &mut Criterion) {
                         let new_key_num = key_ctr;
                         key_ctr += 1;
                         gen_key_and_value(&mut rng, new_key_num)
-                    }
-                })
-                .collect()
-        })
-        .collect();
+                    };
+                    batch_input[i] = (key, value);
+                }
 
-    // Benchmark
-    let mut batch_idx = 0usize;
-    c.bench_function(
-        &format!("batch_insert_{}_into_{}k", BATCH_SIZE, PREFILL_COUNT / 1000),
-        |b| {
-            b.iter(|| {
-                let batch = &pregenerated_batches[batch_idx % NUM_PREGENERATED];
-                batch_idx += 1;
-                do_batch_insert(&conn, batch);
+                do_batch_insert(&conn, &batch_input);
             });
         },
     );
