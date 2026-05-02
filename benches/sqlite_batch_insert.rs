@@ -1,0 +1,305 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use criterion::{Criterion, criterion_group, criterion_main};
+use rand::RngExt;
+use rusqlite::{Connection, OptionalExtension, params};
+
+use waict_merkle_patricia_tree::{
+    InteriorNode, Prefix, set_leaf_stage1, set_leaf_stage2, set_leaf_stage3,
+};
+
+const PREFILL_COUNT: usize = 250_000;
+const BATCH_SIZE: usize = 1000;
+
+// ---------------------------------------------------------------------------
+// Prefix <-> 34-byte BLOB encoding
+// ---------------------------------------------------------------------------
+
+/// Serializes a prefix into a SQLite key key
+fn serialize_key(prefix: &Prefix) -> Vec<u8> {
+    // Our key is the prefix bits followed by a big-endian representation of the prefix length. The
+    // ordering on this 34-byte string is precisely the lexicographic ordering we use in our
+    // algorithms, so hopfully it makes lookup fast
+    let mut buf = Vec::with_capacity(34);
+    buf.extend_from_slice(prefix.bits());
+    buf.extend_from_slice(&(prefix.bits_len() as u16).to_be_bytes());
+    buf
+}
+
+/// Deserializes a SQLite key into a prefix
+fn deserialize_key(blob: &[u8]) -> Prefix {
+    let mut bits = [0u8; 32];
+    bits.copy_from_slice(&blob[..32]);
+    let bits_len = u16::from_be_bytes([blob[32], blob[33]]) as usize;
+    Prefix::new(bits, bits_len)
+}
+
+/// Deserializes a SQLite row into an interior node
+fn deserialize_row(
+    hash_blob: &[u8],
+    left: Option<Vec<u8>>,
+    right: Option<Vec<u8>>,
+) -> InteriorNode {
+    let mut hash = [0u8; 32];
+    hash.copy_from_slice(hash_blob);
+    let children = match (left, right) {
+        (Some(l), Some(r)) => Some((deserialize_key(&l), deserialize_key(&r))),
+        (None, None) => None,
+        _ => panic!("either both children are present or neither"),
+    };
+    InteriorNode::new(hash, children)
+}
+
+// ---------------------------------------------------------------------------
+// SQLite helpers
+// ---------------------------------------------------------------------------
+
+fn open_db(path: &Path) -> Connection {
+    let conn = Connection::open(path).expect("failed to open db");
+    conn.execute_batch("PRAGMA journal_mode = WAL;").unwrap();
+    conn
+}
+
+fn cache_dir() -> PathBuf {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join("bench_cache");
+    std::fs::create_dir_all(&dir).expect("failed to create bench_cache dir");
+    dir
+}
+
+fn create_table(conn: &Connection) {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS interior_nodes (
+            prefix_key  BLOB NOT NULL PRIMARY KEY,
+            hash        BLOB NOT NULL,
+            left_child  BLOB,
+            right_child BLOB
+        ) WITHOUT ROWID;",
+    )
+    .expect("failed to create table");
+}
+
+/// Upsert a batch of nodes inside a transaction, then commit (which flushes with synchronous=FULL).
+fn upsert_nodes(conn: &Connection, nodes: &BTreeMap<Prefix, InteriorNode>) {
+    let tx = conn.unchecked_transaction().unwrap();
+    {
+        let mut stmt = tx
+            .prepare_cached(
+                "INSERT OR REPLACE INTO interior_nodes (prefix_key, hash, left_child, right_child)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )
+            .unwrap();
+
+        for (prefix, node) in nodes {
+            let prefix = serialize_key(prefix);
+            let hash: &[u8] = node.hash();
+            let left = node.children().map(|(l, _)| serialize_key(&l));
+            let right = node.children().map(|(_, r)| serialize_key(&r));
+            stmt.execute(params![prefix, hash, left, right]).unwrap();
+        }
+    }
+    tx.commit().unwrap();
+}
+
+/// Max parameters per SQL statement (well under SQLite's 32766 limit).
+const QUERY_CHUNK_SIZE: usize = 10_000;
+
+/// Batch-fetch rows whose prefix_key is in the given set, using `IN (...)` queries.
+/// Large sets are automatically chunked to stay within SQLite's variable limit.
+fn batch_get(conn: &Connection, prefixes: &BTreeSet<Prefix>) -> BTreeMap<Prefix, InteriorNode> {
+    if prefixes.is_empty() {
+        return BTreeMap::new();
+    }
+
+    let encoded: Vec<Vec<u8>> = prefixes.iter().map(|p| serialize_key(p)).collect();
+    let mut map = BTreeMap::new();
+
+    for chunk in encoded.chunks(QUERY_CHUNK_SIZE) {
+        let placeholders = make_placeholders(chunk.len());
+        let sql = format!(
+            "SELECT prefix_key, hash, left_child, right_child
+             FROM interior_nodes WHERE prefix_key IN ({})",
+            placeholders
+        );
+
+        let mut stmt = conn.prepare(&sql).unwrap();
+        let param_refs: Vec<&dyn rusqlite::types::ToSql> = chunk
+            .iter()
+            .map(|v| v as &dyn rusqlite::types::ToSql)
+            .collect();
+
+        let rows = stmt
+            .query_map(param_refs.as_slice(), |row| {
+                let prefix_blob: Vec<u8> = row.get(0)?;
+                let hash_blob: Vec<u8> = row.get(1)?;
+                let left_blob: Option<Vec<u8>> = row.get(2)?;
+                let right_blob: Option<Vec<u8>> = row.get(3)?;
+                Ok((prefix_blob, hash_blob, left_blob, right_blob))
+            })
+            .unwrap();
+
+        for row in rows {
+            let (prefix_blob, hash_blob, left_blob, right_blob) = row.unwrap();
+            let prefix = deserialize_key(&prefix_blob);
+            let node = deserialize_row(&hash_blob, left_blob, right_blob);
+            map.insert(prefix, node);
+        }
+    }
+    map
+}
+
+fn make_placeholders(n: usize) -> String {
+    let mut s = String::with_capacity(n * 2);
+    for i in 0..n {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push('?');
+    }
+    s
+}
+
+/// Get the root node (smallest prefix_key by bits_len, which means smallest encoded value
+/// because bits_len occupies the last 2 bytes in big-endian).
+fn get_root(conn: &Connection) -> Option<(Prefix, InteriorNode)> {
+    // The root is the entry with the shortest prefix_len. Because the last 2 bytes of prefix_key
+    // encode bits_len in big-endian, and the table is sorted by prefix_key, we can't simply do
+    // MIN(prefix_key). Instead we sort by the suffix.
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT prefix_key, hash, left_child, right_child
+             FROM interior_nodes
+             ORDER BY substr(prefix_key, 33, 2), prefix_key
+             LIMIT 1",
+        )
+        .unwrap();
+
+    stmt.query_row([], |row| {
+        let prefix_blob: Vec<u8> = row.get(0)?;
+        let hash_blob: Vec<u8> = row.get(1)?;
+        let left_blob: Option<Vec<u8>> = row.get(2)?;
+        let right_blob: Option<Vec<u8>> = row.get(3)?;
+        Ok((prefix_blob, hash_blob, left_blob, right_blob))
+    })
+    .optional()
+    .unwrap()
+    .map(|(prefix_blob, hash_blob, left_blob, right_blob)| {
+        (
+            deserialize_key(&prefix_blob),
+            deserialize_row(&hash_blob, left_blob, right_blob),
+        )
+    })
+}
+
+/// Insert a batch of key-value pairs into the SQLite-backed tree and flush to disk.
+fn do_batch_insert(conn: &Connection, keys_and_values: &[([u8; 32], [u8; 32])]) {
+    let keys: Vec<&[u8; 32]> = keys_and_values.iter().map(|(k, _)| k).collect();
+
+    // Stage 1: compute prefixes to fetch
+    let to_fetch = set_leaf_stage1(&keys);
+    let stage1_nodes = batch_get(conn, &to_fetch);
+
+    // Stage 2: compute copath prefixes and fetch
+    let to_fetch = set_leaf_stage2(&keys, &stage1_nodes);
+    let stage2_nodes = batch_get(conn, &to_fetch);
+    let mut combined: BTreeMap<Prefix, InteriorNode> =
+        stage1_nodes.into_iter().chain(stage2_nodes).collect();
+
+    // Stage 3: compute new/updated nodes
+    let root = get_root(conn);
+    let new_nodes = set_leaf_stage3(keys_and_values, root, &mut combined);
+
+    // Write back to SQLite and flush
+    upsert_nodes(conn, &new_nodes);
+}
+
+// ---------------------------------------------------------------------------
+// Benchmark
+// ---------------------------------------------------------------------------
+
+/// Build (or load from cache) the prefilled DB. Returns the working DB path.
+fn setup_prefilled_db(work_db: &Path) -> PathBuf {
+    let cache = cache_dir();
+    let cached_db = cache.join("prefill.db");
+
+    if cached_db.exists() {
+        eprintln!("Loading prefilled DB from cache...");
+        std::fs::copy(&cached_db, work_db).expect("failed to copy cached db");
+        return work_db.to_path_buf();
+    }
+
+    eprintln!(
+        "Prefilling tree with {} leaves (no cache found)...",
+        PREFILL_COUNT
+    );
+    let conn = open_db(work_db);
+    create_table(&conn);
+
+    let mut rng = rand::rng();
+
+    conn.execute_batch("PRAGMA synchronous = OFF;").unwrap();
+    let prefill_batch = 5000;
+    for chunk_start in (0..PREFILL_COUNT).step_by(prefill_batch) {
+        let chunk_end = (chunk_start + prefill_batch).min(PREFILL_COUNT);
+        let batch: Vec<([u8; 32], [u8; 32])> = (chunk_start..chunk_end)
+            .map(|_| (rng.random(), rng.random()))
+            .collect();
+        do_batch_insert(&conn, &batch);
+        if chunk_start % 50_000 == 0 {
+            eprintln!(
+                "  prefilled {}/{}",
+                chunk_end.min(PREFILL_COUNT),
+                PREFILL_COUNT
+            );
+        }
+    }
+    eprintln!("Prefill complete. Saving cache...");
+
+    // Checkpoint WAL to consolidate into a single file, then save
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+        .unwrap();
+    drop(conn);
+    std::fs::copy(work_db, &cached_db).expect("failed to save db cache");
+    eprintln!("Cache saved to {:?}", cache);
+
+    work_db.to_path_buf()
+}
+
+fn bench_batch_insert(c: &mut Criterion) {
+    let mut rng = rand::rng();
+
+    // -- Setup: create or load prefilled DB --
+    let tmp_dir = tempfile::tempdir().expect("failed to create temp dir");
+    let work_db = tmp_dir.path().join("bench.db");
+    setup_prefilled_db(&work_db);
+    let conn = open_db(&work_db);
+    conn.execute_batch("PRAGMA synchronous = FULL;").unwrap();
+
+    // Pre-generate batches of random keys to rotate through during the benchmark.
+    let num_pregenerated = 64;
+    let pregenerated_batches: Vec<Vec<([u8; 32], [u8; 32])>> = (0..num_pregenerated)
+        .map(|_| {
+            (0..BATCH_SIZE)
+                .map(|_| (rng.random(), rng.random()))
+                .collect()
+        })
+        .collect();
+
+    // -- Benchmark --
+    let mut batch_idx = 0usize;
+    c.bench_function(
+        &format!("batch_insert_{}_into_{}k", BATCH_SIZE, PREFILL_COUNT / 1000),
+        |b| {
+            b.iter(|| {
+                let batch = &pregenerated_batches[batch_idx % num_pregenerated];
+                batch_idx += 1;
+                do_batch_insert(&conn, batch);
+            });
+        },
+    );
+}
+
+criterion_group!(benches, bench_batch_insert);
+criterion_main!(benches);

@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 #[cfg(test)]
 mod test_util;
 
-type Hash = [u8; 32];
+pub type Hash = [u8; 32];
 
 /// A bit string of up to 256 bits
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -23,7 +23,7 @@ impl Bitstring {
     ///
     /// # Panics
     /// Panics if `bits_len > 256`.
-    fn new(mut bits: [u8; 32], bits_len: usize) -> Self {
+    pub fn new(mut bits: [u8; 32], bits_len: usize) -> Self {
         assert!(bits_len <= 256, "bits_len must be <= 256");
 
         // Do some zero-padding if the length is less than 256
@@ -47,6 +47,14 @@ impl Bitstring {
 
         // Invariant is maintained because of the zero-padding we did
         Bitstring { bits, bits_len }
+    }
+
+    pub fn bits(&self) -> &[u8; 32] {
+        &self.bits
+    }
+
+    pub fn bits_len(&self) -> usize {
+        self.bits_len
     }
 
     /// Returns the size of the common prefix between this bitstring and the other
@@ -160,7 +168,21 @@ pub struct InteriorNode {
     children: Option<(Prefix, Prefix)>,
 }
 
-pub(crate) fn leaf_to_interior(key: [u8; 32], value: [u8; 32]) -> (Prefix, InteriorNode) {
+impl InteriorNode {
+    pub fn new(hash: Hash, children: Option<(Prefix, Prefix)>) -> Self {
+        Self { hash, children }
+    }
+
+    pub fn hash(&self) -> &Hash {
+        &self.hash
+    }
+
+    pub fn children(&self) -> Option<(Prefix, Prefix)> {
+        self.children
+    }
+}
+
+pub fn leaf_to_interior(key: [u8; 32], value: [u8; 32]) -> (Prefix, InteriorNode) {
     let hash = Sha256::new()
         .chain_update([0x00])
         .chain_update(key)

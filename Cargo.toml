@@ -8,7 +8,14 @@ sha2 = "0.11.0"
 
 [dev-dependencies]
 base64 = "0.22.1"
+criterion = { version = "0.5", features = ["html_reports"] }
 rand = "0.10.1"
+rusqlite = { version = "0.31", features = ["bundled"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.149"
 serde_with = { version = "3.18.0", features = ["base64"] }
+tempfile = "3"
+
+[[bench]]
+name = "sqlite_batch_insert"
+harness = false
