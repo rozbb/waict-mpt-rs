@@ -254,6 +254,14 @@ pub fn single_set_leaf_stage1(key: [u8; 32]) -> BTreeSet<Prefix> {
     (0..256).map(|i| Bitstring::new(key, i)).collect()
 }
 
+/// Stage 1: Grab all the nodes on the tree that are on the direct path from the keys to the root
+pub fn set_leaf_stage1(keys: &[&[u8; 32]]) -> BTreeSet<Prefix> {
+    // The direct path is all the prefixes of the key
+    keys.iter()
+        .flat_map(|key| (0..256).map(|i| Bitstring::new(**key, i)))
+        .collect()
+}
+
 // Stage 2: Grab all the nodes on the tree that are on the copath from the key to the root. These
 // are necessary to recompute hashes. `stage1_result` is the set of nodes that were requested by
 // `set_leaf_stage1`.
@@ -282,6 +290,18 @@ pub fn single_set_leaf_stage2(
                 vec![]
             }
         })
+        .collect()
+}
+
+// Stage 2: Grab all the nodes on the tree that are on the copath from the keys to the root. These
+// are necessary to recompute hashes. `stage1_result` is the set of nodes that were requested by
+// `set_leaf_stage1`.
+pub fn set_leaf_stage2(
+    keys: &[&[u8; 32]],
+    stage1_result: &BTreeMap<Prefix, InteriorNode>,
+) -> BTreeSet<Prefix> {
+    keys.iter()
+        .flat_map(|key| single_set_leaf_stage2(**key, stage1_result))
         .collect()
 }
 
@@ -365,6 +385,29 @@ pub fn single_set_leaf_stage3(
     }
 
     ret
+}
+
+// Returns the interior nodes that need to be updated. `root` is the root of the tree (`None` if the
+// tree is empty), and `all_results` is the combined map of all the entries fetched after stage1 and
+// stage2
+pub fn set_leaf_stage3(
+    keys_and_values: &[([u8; 32], [u8; 32])],
+    root: Option<(Prefix, InteriorNode)>,
+    all_results: &mut BTreeMap<Prefix, InteriorNode>,
+) -> BTreeMap<Prefix, InteriorNode> {
+    // We insert the root node into the all_results map, and then do not pass the root into the
+    // underlying function. This is because the root is liable to change across computation. This
+    // change will be tracked in all_results. We don't want to pass in a stale root 10 iterations
+    // from now.
+    root.map(|(p, n)| all_results.insert(p, n));
+
+    keys_and_values
+        .iter()
+        .map(|(k, v)| single_set_leaf_stage3(*k, *v, None, all_results))
+        .fold(BTreeMap::new(), |mut acc, map| {
+            acc.extend(map);
+            acc
+        })
 }
 
 /// Returns the inclusion proof for the given key. `all_results` must be the `all_results` input
@@ -776,6 +819,38 @@ mod tests {
             );
             (new_root.1.hash, proof)
         }
+
+        /// Inserts all the given keys and values. Returns the root at the end of all insertions, as
+        /// well as a proof for the last key
+        fn batch_insert(&mut self, keys_and_values: &[([u8; 32], [u8; 32])]) -> (Hash, Vec<u8>) {
+            let keys = keys_and_values.iter().map(|(k, _)| k).collect::<Vec<_>>();
+
+            // Do stage1 and fetch the nodes
+            let to_fetch = set_leaf_stage1(&keys);
+            let stage1_nodes: BTreeMap<_, _> = self.batch_get(to_fetch);
+
+            // Do stage2 and fetch the nodes and combine it with the stage1 nodes
+            let to_fetch = set_leaf_stage2(&keys, &stage1_nodes);
+            let stage2_nodes = self.batch_get(to_fetch);
+            let mut combined_nodes: BTreeMap<_, _> =
+                stage1_nodes.into_iter().chain(stage2_nodes).collect();
+
+            // Do stage3 and update the tree
+            let root = self.root();
+            let new_nodes = set_leaf_stage3(keys_and_values, root, &mut combined_nodes);
+            new_nodes.into_iter().for_each(|(prefix, node)| {
+                self.0.insert(prefix, node);
+            });
+
+            // Return the new root hash and inclusion proof
+            let new_root = self.root().unwrap();
+            let proof = compute_inclusion_proof_after_single_set_leaf_stage3(
+                **keys.last().unwrap(),
+                new_root,
+                &combined_nodes,
+            );
+            (new_root.1.hash, proof)
+        }
     }
 
     #[test]
@@ -819,5 +894,32 @@ mod tests {
                 &computed_proof
             ));
         }
+    }
+
+    #[test]
+    fn batch_insertion() {
+        let mut rng = rand::rng();
+
+        let mut tree = InMemoryTree::default();
+
+        // Do a batch insert of 100 random elements
+        let leaves: Vec<([u8; 32], [u8; 32])> =
+            (0..100).map(|_| (rng.random(), rng.random())).collect();
+        let (computed_root_hash, computed_proof) = tree.batch_insert(&leaves);
+
+        // Now do 100 single inserts
+        let mut tree2 = InMemoryTree::default();
+        let (mut expected_root_hash, mut expected_proof) = ([0u8; 32], Vec::new());
+        for (key, value) in &leaves {
+            let (h, p) = tree2.insert(*key, *value);
+            expected_root_hash = h;
+            expected_proof = p;
+        }
+
+        // The final root from the single inserts above should be the same as the root resulting
+        // from batch inserts
+        assert_eq!(computed_root_hash, expected_root_hash);
+        // Ditto the inclusion proof for the final leaf
+        assert_eq!(computed_proof, expected_proof);
     }
 }
