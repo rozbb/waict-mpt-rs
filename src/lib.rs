@@ -323,13 +323,22 @@ pub fn single_set_leaf_stage3(
 
     // Base case: if there are no results, the tree is empty, so just return the node to insert
     if all_results.is_empty() {
+        // Insert the new node into all_results because we will use that later for inclusion proofs
+        // or repeated insertion
+        all_results.insert(prefix, node);
         return ret;
     }
 
     // Otherwise, first find the nearest neighbor to node out of all the provided prefixes, by similarity
     let nearest_neighbor_prefix = *all_results
         .keys()
-        .max_by_key(|&p| p.similarity(&prefix))
+        // We must include the bits_len in the comparison because we might have a lot of nodes in
+        // all_result, including some that are parents of others. The definition of similarity has
+        // no tie-breaker for when a node is equally similar to another node and its parent (this is
+        // because this can never happen in the Inclusion function definition). We need this
+        // algorithm to choose the shortest prefix in this situation, since that's effectively what
+        // single-insertion does.
+        .max_by_key(|&p| (p.similarity(&prefix), core::cmp::Reverse(p.bits_len)))
         .unwrap();
 
     let nearest_neighbor = *all_results.get(&nearest_neighbor_prefix).unwrap();
