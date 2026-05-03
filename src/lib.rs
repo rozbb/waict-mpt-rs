@@ -318,12 +318,18 @@ pub fn single_set_leaf_stage2(
 // Stage 2: Grab all the nodes on the tree that are on the copath from the keys to the root. These
 // are necessary to recompute hashes. `stage1_result` is the set of nodes that were requested by
 // `set_leaf_stage1`.
+//
+// For the batch case, the union of copath nodes across all keys is exactly: all children of
+// stage1_result nodes that aren't already in stage1_result. A child is either a direct-path node
+// (already in stage1_result) or a copath node for at least one key (needs fetching).
 pub fn set_leaf_stage2(
-    keys: &[&[u8; 32]],
+    _keys: &[&[u8; 32]],
     stage1_result: &BTreeMap<Prefix, InteriorNode>,
 ) -> BTreeSet<Prefix> {
-    keys.iter()
-        .flat_map(|key| single_set_leaf_stage2(**key, stage1_result))
+    stage1_result
+        .values()
+        .flat_map(|node| node.children().into_iter().flat_map(|(l, r)| [l, r]))
+        .filter(|child| !stage1_result.contains_key(child))
         .collect()
 }
 

@@ -19,14 +19,11 @@ const BATCH_SIZE: usize = 1000;
 // Serialization routines
 // ---------------------------------------------------------------------------
 
-/// Serializes a prefix into a SQLite key key
-fn serialize_key(prefix: &Prefix) -> Vec<u8> {
-    // Our key is the prefix bits followed by a big-endian representation of the prefix length. The
-    // ordering on this 34-byte string is precisely the lexicographic ordering we use in our
-    // algorithms, so hopfully it makes lookup fast
-    let mut buf = Vec::with_capacity(34);
-    buf.extend_from_slice(prefix.bits());
-    buf.extend_from_slice(&(prefix.bits_len() as u16).to_be_bytes());
+/// Serializes a prefix into a SQLite key
+fn serialize_key(prefix: &Prefix) -> [u8; 34] {
+    let mut buf = [0u8; 34];
+    buf[..32].copy_from_slice(prefix.bits());
+    buf[32..].copy_from_slice(&(prefix.bits_len() as u16).to_be_bytes());
     buf
 }
 
@@ -140,7 +137,7 @@ fn batch_get(conn: &Connection, prefixes: &BTreeSet<Prefix>) -> BTreeMap<Prefix,
         return BTreeMap::new();
     }
 
-    let encoded: Vec<Vec<u8>> = prefixes.iter().map(|p| serialize_key(p)).collect();
+    let encoded: Vec<_> = prefixes.iter().map(|p| serialize_key(p)).collect();
     let mut map = BTreeMap::new();
 
     for chunk in encoded.chunks(QUERY_CHUNK_SIZE) {
@@ -158,14 +155,15 @@ fn batch_get(conn: &Connection, prefixes: &BTreeSet<Prefix>) -> BTreeMap<Prefix,
             .collect();
 
         // Make the query and insert all the rows
-        stmt.query_and_then(param_refs.as_slice(), |row| {
+        stmt.query_map(param_refs.as_slice(), |row| {
             let (prefix, node) = deserialize_row(row);
             map.insert(prefix, node);
-            Ok::<(), rusqlite::Error>(())
+            Ok(())
         })
         .unwrap()
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap();
+        .for_each(|r| {
+            r.unwrap();
+        });
     }
 
     map
