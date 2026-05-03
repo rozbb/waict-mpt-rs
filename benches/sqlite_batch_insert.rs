@@ -293,7 +293,7 @@ fn setup_prefilled_db(work_db: &Path) -> PathBuf {
 const PCT_OLD_KEYS: f64 = 0.8;
 
 fn bench_batch_insert(c: &mut Criterion) {
-    let mut group = c.benchmark_group("My Group");
+    let mut group = c.benchmark_group("Insertion");
 
     let mut rng = rand::rng();
 
@@ -307,7 +307,7 @@ fn bench_batch_insert(c: &mut Criterion) {
     let mut key_ctr = PREFILL_COUNT;
 
     // Benchmark
-    let mut batch_input = Vec::with_capacity(BATCH_SIZE);
+    let mut batch_input = vec![([0u8; 32], [0u8; 32]); BATCH_SIZE];
     group.throughput(Throughput::Elements(BATCH_SIZE as u64));
     group.bench_function(
         &format!("batch_insert_{}_into_{}k", BATCH_SIZE, PREFILL_COUNT / 1000),
