@@ -365,7 +365,7 @@ pub fn get_path_and_copath_iterative(
 pub fn batch_get_path_and_copath_iterative(
     keys: &[&[u8; 32]],
     tree_so_far: &BTreeMap<Prefix, InteriorNode>,
-) -> Vec<Prefix> {
+) -> BTreeSet<Prefix> {
     keys.iter()
         .flat_map(|key| get_path_and_copath_iterative(**key, tree_so_far))
         .collect()

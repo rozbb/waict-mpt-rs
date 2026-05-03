@@ -7,7 +7,8 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use sha2::{Digest, Sha256};
 use waict_merkle_patricia_tree::{
-    InteriorNode, Prefix, set_leaf_stage1, set_leaf_stage2, set_leaf_stage3,
+    InteriorNode, Prefix, batch_get_path_and_copath_iterative, set_leaf_stage1, set_leaf_stage2,
+    set_leaf_stage3,
 };
 
 /// The number of entries to put into the SQLite database before we start benchmarks
@@ -225,6 +226,33 @@ fn do_batch_insert(conn: &Connection, keys_and_values: &[([u8; 32], [u8; 32])]) 
     upsert_nodes(conn, &new_nodes);
 }
 
+// Do a batch insert using the iterative fetch method. This more than 10x fewer fetches, but requires more round trips with the db
+fn do_batch_insert_using_iterative(conn: &Connection, keys_and_values: &[([u8; 32], [u8; 32])]) {
+    let keys: Vec<&[u8; 32]> = keys_and_values.iter().map(|(k, _)| k).collect();
+    let root = get_root(conn);
+
+    // Initial tree view, which we will grow downwards
+    let mut tree_view = if let Some(root) = root {
+        BTreeMap::from([root])
+    } else {
+        BTreeMap::new()
+    };
+    let mut nodes_to_fetch = batch_get_path_and_copath_iterative(&keys, &tree_view);
+    while !nodes_to_fetch.is_empty() {
+        batch_get(conn, &nodes_to_fetch)
+            .iter()
+            .for_each(|(prefix, node)| {
+                tree_view.insert(prefix.clone(), node.clone());
+            });
+        nodes_to_fetch = batch_get_path_and_copath_iterative(&keys, &tree_view);
+    }
+
+    let new_nodes = set_leaf_stage3(keys_and_values, root, &mut tree_view);
+
+    // Write back to SQLite and flush
+    upsert_nodes(conn, &new_nodes);
+}
+
 // ---------------------------------------------------------------------------
 // Benchmark
 // ---------------------------------------------------------------------------
@@ -290,7 +318,11 @@ fn setup_prefilled_db(work_db: &Path) -> PathBuf {
 /// Percentage of every batch that is updating an old key
 const PCT_OLD_KEYS: f64 = 0.8;
 
-fn bench_batch_insert(c: &mut Criterion) {
+// Bench insertion using insertion function F
+fn bench_batch_insert<F>(c: &mut Criterion, name: &str, insertion_func: F)
+where
+    F: Fn(&Connection, &[([u8; 32], [u8; 32])]),
+{
     let mut group = c.benchmark_group("Insertion");
 
     let mut rng = rand::rng();
@@ -308,7 +340,7 @@ fn bench_batch_insert(c: &mut Criterion) {
     let mut batch_input = vec![([0u8; 32], [0u8; 32]); BATCH_SIZE];
     group.throughput(Throughput::Elements(BATCH_SIZE as u64));
     group.bench_function(
-        &format!("batch_insert_{}_into_{}k", BATCH_SIZE, PREFILL_COUNT / 1000),
+        &format!("{}_{}_into_{}k", name, BATCH_SIZE, PREFILL_COUNT / 1000),
         |b| {
             b.iter(|| {
                 // Update the input with a fresh batch
@@ -326,11 +358,23 @@ fn bench_batch_insert(c: &mut Criterion) {
                     batch_input[i] = (key, value);
                 }
 
-                do_batch_insert(&conn, &batch_input);
+                insertion_func(&conn, &batch_input);
             });
         },
     );
 }
 
-criterion_group!(benches, bench_batch_insert);
+fn bench_batch_insert_tworound(c: &mut Criterion) {
+    bench_batch_insert(c, "two-round batch insert", do_batch_insert);
+}
+
+fn bench_batch_insert_iterative(c: &mut Criterion) {
+    bench_batch_insert(c, "iterative batch insert", do_batch_insert_using_iterative);
+}
+
+criterion_group!(
+    benches,
+    bench_batch_insert_tworound,
+    bench_batch_insert_iterative
+);
 criterion_main!(benches);
