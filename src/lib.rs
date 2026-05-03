@@ -315,13 +315,17 @@ pub fn single_set_leaf_stage2(
         .collect()
 }
 
-// Returns the prefixes that need to be fetched next. `tree_so_far` MUST contain at least the root.
-// Call this, fetch the returned prefixes, and repeat until this returns Nonrepeat until this
-// returns None.
+// Returns the prefixes that need to be fetched next. `tree_so_far` MUST contain the root if it
+// exists.  Call this, fetch the returned prefixes, and repeat until this returns the empty vector.
+// Also returns empty vector when the input tree is empty
 pub fn get_path_and_copath_iterative(
     key: [u8; 32],
     tree_so_far: &BTreeMap<Prefix, InteriorNode>,
-) -> Option<Vec<Prefix>> {
+) -> Vec<Prefix> {
+    if tree_so_far.is_empty() {
+        return Vec::new();
+    }
+
     let key = Prefix::new(key, 256);
 
     // Find more nodes on the direct path and copath by traversing the tree
@@ -340,9 +344,9 @@ pub fn get_path_and_copath_iterative(
         ) {
             (Some(l), Some(r)) => (l, r),
             // If one or both children don't exist, that's the next thing to fetch
-            (Some(_), None) => return Some(vec![right_child_prefix]),
-            (None, Some(_)) => return Some(vec![left_child_prefix]),
-            (None, None) => return Some(vec![left_child_prefix, right_child_prefix]),
+            (Some(_), None) => return vec![right_child_prefix],
+            (None, Some(_)) => return vec![left_child_prefix],
+            (None, None) => return vec![left_child_prefix, right_child_prefix],
         };
 
         // Recurse on the child that's on the direct path to the key
@@ -354,7 +358,17 @@ pub fn get_path_and_copath_iterative(
     }
 
     // If there are no children, we're done
-    None
+    Vec::new()
+}
+
+// Batch version of get_path_and_copath
+pub fn batch_get_path_and_copath_iterative(
+    keys: &[&[u8; 32]],
+    tree_so_far: &BTreeMap<Prefix, InteriorNode>,
+) -> Vec<Prefix> {
+    keys.iter()
+        .flat_map(|key| get_path_and_copath_iterative(**key, tree_so_far))
+        .collect()
 }
 
 // Stage 2: Grab all the nodes on the tree that are on the copath from the keys to the root. These
@@ -978,29 +992,25 @@ mod tests {
         }
 
         fn insert_using_iterative(&mut self, key: [u8; 32], value: [u8; 32]) -> Vec<u8> {
-            // If this tree is empty, make a new root and return the empty proof
-            if self.0.is_empty() {
-                let (prefix, node) = leaf_to_interior(key, value);
-                self.0.insert(prefix, node);
-                return Vec::new();
-            }
-
-            // Otherwise get the root and grow the necessary view of the tree
-            let (root_prefix, root) = self.root().unwrap();
-            let mut tree_view = BTreeMap::from([(root_prefix, root)]);
+            let mut tree_view = if let Some(root) = self.root() {
+                BTreeMap::from([root])
+            } else {
+                BTreeMap::new()
+            };
 
             // Keep calling get_path_and_copath_iterative, fetching its requested prefixes, until it
             // returns None
-            while let Some(nodes_to_fetch) = get_path_and_copath_iterative(key, &tree_view) {
+            let mut nodes_to_fetch = get_path_and_copath_iterative(key, &tree_view);
+            while !nodes_to_fetch.is_empty() {
                 nodes_to_fetch.into_iter().for_each(|prefix| {
                     let val = self.0.get(&prefix).cloned().unwrap();
                     tree_view.insert(prefix, val);
-                })
+                });
+                nodes_to_fetch = get_path_and_copath_iterative(key, &tree_view);
             }
 
             // Finally do stage3 and update the tree
-            let new_nodes =
-                single_set_leaf_stage3(key, value, Some((root_prefix, root)), &mut tree_view);
+            let new_nodes = single_set_leaf_stage3(key, value, self.root(), &mut tree_view);
             new_nodes.into_iter().for_each(|(prefix, node)| {
                 self.0.insert(prefix, node);
             });
@@ -1008,6 +1018,44 @@ mod tests {
             // Return the inclusion proof
             let new_root = self.root().unwrap();
             compute_inclusion_proof_after_single_set_leaf_stage3(key, new_root, &tree_view)
+        }
+
+        fn batch_insert_using_iterative(
+            &mut self,
+            keys_and_values: &[([u8; 32], [u8; 32])],
+        ) -> Vec<u8> {
+            let keys = keys_and_values.iter().map(|(k, _)| k).collect::<Vec<_>>();
+
+            let mut tree_view = if let Some(root) = self.root() {
+                BTreeMap::from([root])
+            } else {
+                BTreeMap::new()
+            };
+
+            // Keep calling get_path_and_copath_iterative, fetching its requested prefixes, until it
+            // returns None
+            let mut nodes_to_fetch = batch_get_path_and_copath_iterative(&keys, &tree_view);
+            while !nodes_to_fetch.is_empty() {
+                nodes_to_fetch.into_iter().for_each(|prefix| {
+                    let val = self.0.get(&prefix).cloned().unwrap();
+                    tree_view.insert(prefix, val);
+                });
+                nodes_to_fetch = batch_get_path_and_copath_iterative(&keys, &tree_view);
+            }
+
+            // Finally do stage3 and update the tree
+            let new_nodes = set_leaf_stage3(keys_and_values, self.root(), &mut tree_view);
+            new_nodes.into_iter().for_each(|(prefix, node)| {
+                self.0.insert(prefix, node);
+            });
+
+            // Return the inclusion proof
+            let new_root = self.root().unwrap();
+            compute_inclusion_proof_after_single_set_leaf_stage3(
+                **keys.last().unwrap(),
+                new_root,
+                &tree_view,
+            )
         }
 
         /// Inserts all the given keys and values. Returns the root at the end of all insertions, as
@@ -1126,16 +1174,22 @@ mod tests {
         }
     }
 
+    // Tests batch_insert against insert. Also tests batch_insert_using_iterative against batch_insert
     #[test]
     fn batch_insertion() {
         let mut rng = rand::rng();
 
         let mut tree = InMemoryTree::default();
+        // This tree is for use with batch_insert_using_iterative
+        let mut tree2 = InMemoryTree::default();
 
         // Do a batch insert of 100 random elements
         let leaves: Vec<([u8; 32], [u8; 32])> =
             (0..100).map(|_| (rng.random(), rng.random())).collect();
         let (computed_root_hash, computed_proof) = tree.batch_insert(&leaves);
+        // Check batch_insert_using_iterative against batch_insert
+        assert_eq!(computed_proof, tree2.batch_insert_using_iterative(&leaves));
+        assert_eq!(computed_root_hash, tree2.root().unwrap().1.hash);
 
         // Now do 100 single inserts
         let mut tree2 = InMemoryTree::default();
@@ -1150,19 +1204,6 @@ mod tests {
         assert_eq!(computed_root_hash, expected_root_hash);
         // Ditto the inclusion proof for the final leaf
         assert_eq!(computed_proof, expected_proof);
-    }
-
-    // Checks that insert_using_iterative matches insert
-    #[test]
-    fn insert_using_iterative() {
-        let mut tree = InMemoryTree::default();
-        let key = [0u8; 32];
-        let value = [1u8; 32];
-
-        let proof = tree.insert(key, value);
-        let proof_iterative = tree.insert_using_iterative(key, value);
-
-        assert_eq!(proof, proof_iterative);
     }
 
     // Tests insertion of same key into an empty tree, twice in a row
