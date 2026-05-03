@@ -339,6 +339,9 @@ pub fn single_set_leaf_stage3(
     let (prefix, node) = leaf_to_interior(key, value);
     root.map(|(p, n)| all_results.insert(p, n));
 
+    // Property: all_results contains is subtree of the real tree. That is, every element can be
+    // reached by descending from the root, which is the smallest key in the map
+
     // Our output
     let mut ret = BTreeMap::new();
     ret.insert(prefix.clone(), node.clone());
@@ -346,35 +349,42 @@ pub fn single_set_leaf_stage3(
     // Base case: if there are no results, the tree is empty, so just return the node to insert
     if all_results.is_empty() {
         // Insert the new node into all_results because we will use that later for inclusion proofs
-        // or repeated insertion
+        // or repeated insertion. If this is an overwrite, we will recompute the parents anyway
         all_results.insert(prefix, node);
         return ret;
     }
 
     // Otherwise, first find the nearest neighbor to node out of all the provided prefixes, by similarity
-    let nearest_neighbor_prefix = *all_results
-        .keys()
-        // We must include the bits_len in the comparison because we might have a lot of nodes in
-        // all_result, including some that are parents of others. The definition of similarity has
-        // no tie-breaker for when a node is equally similar to another node and its parent (this is
-        // because this can never happen in the Inclusion function definition). We need this
-        // algorithm to choose the shortest prefix in this situation, since that's effectively what
-        // single-insertion does.
-        .max_by_key(|&p| (p.similarity(&prefix), core::cmp::Reverse(p.bits_len)))
-        .unwrap();
+    let Some(nearest_neighbor_prefix) = find_nearest_neighbor_in_tree(&prefix, all_results) else {
+        // If the nearest neighbor is None, that means either the tree is empty (not possible;
+        // handled in the base case above), or the root is this prefix. In that case, we have no
+        // direct path to recompute
+        all_results.insert(prefix, node);
+        return ret;
+    };
 
-    let nearest_neighbor = *all_results.get(&nearest_neighbor_prefix).unwrap();
+    // Create the parent for the node we're inserting. If the parent already exists, then this just
+    // recomputes it wrt the new hash. If it doesn't exist, then this creates it.
+    let parent_prefix = {
+        // This will be the sibling of our inserted node. It may already be its current sibling.
+        let nearest_neighbor = *all_results.get(&nearest_neighbor_prefix).unwrap();
 
-    // Now merge the node with its nearest neighbor
-    let (parent_prefix, parent_node) = compute_parent(
-        &(prefix, node.hash),
-        &(nearest_neighbor_prefix, nearest_neighbor.hash),
-    );
-    // Add the new node to our return value
-    ret.insert(parent_prefix, parent_node);
-    // Also insert the leaf and parent into the results map so ancestor recomputation can find them
-    all_results.insert(parent_prefix, parent_node);
-    all_results.insert(prefix, node);
+        // Now merge the node with its nearest neighbor
+        let (parent_prefix, parent_node) = compute_parent(
+            &(prefix, node.hash),
+            &(nearest_neighbor_prefix, nearest_neighbor.hash),
+        );
+        // Add the new node to our return value
+        ret.insert(parent_prefix, parent_node);
+        // Also insert the leaf and parent into the results map so ancestor recomputation can find them
+        all_results.insert(parent_prefix, parent_node);
+        all_results.insert(prefix, node);
+
+        parent_prefix
+    };
+    // At this point the tree property of all_results is broken: if we did indeed create a new
+    // parent node, then parent_prefix not referenced by any existing node. We will fix this
+    // below during ancestor recomputation.
 
     // Update the direct path nodes to the new parent
     // For each truncation of the new node's prefix, see if that node exists. If so, we need to
@@ -416,6 +426,68 @@ pub fn single_set_leaf_stage3(
     }
 
     ret
+}
+
+/// Given a tree that contains `prefix`, finds the nearest neighbor. The distance is via bitstring
+/// similarity plus prefix length tiebreaker (smaller is better). Returns `None` if the tree is
+/// empty or contains just `prefix`. `tree` MUST have the property that it contains every node on
+/// the direct path to `prefix`, as well as every node on the copath.
+///
+/// # Panics
+/// Panics if there is a missing node on the copath to `prefix`
+fn find_nearest_neighbor_in_tree(
+    prefix: &Prefix,
+    tree: &BTreeMap<Prefix, InteriorNode>,
+) -> Option<Prefix> {
+    // We must include the bits_len in the comparison because we might have a lot of nodes in tree,
+    // including some that are parents of others. The definition of similarity has no tie-breaker
+    // for when a node is equally similar to another node and its parent (this is because this can
+    // never happen in the Inclusion function definition). We need this algorithm to choose the
+    // shortest prefix in this situation, since that's effectively what single-insertion does.
+    let key_func = |p: &Prefix| (p.similarity(prefix), core::cmp::Reverse(p.bits_len));
+
+    // Get the root if it exists and isn't just the current node
+    let Some(mut cur_node_prefix) = tree.keys().next().copied() else {
+        return None;
+    };
+    if cur_node_prefix == *prefix {
+        return None;
+    }
+
+    // Step through the tree starting at the root
+    let mut cur_node = tree.get(&cur_node_prefix).unwrap();
+    loop {
+        let cur_score = key_func(&cur_node_prefix);
+        if let Some((left_child_prefix, right_child_prefix)) = cur_node.children {
+            let left_score = key_func(&left_child_prefix);
+            let right_score = key_func(&right_child_prefix);
+
+            // Note it cannot be the case that both children have a higher score than the parent.
+            // One of them has to have a lower score than the parent because the parent =
+            // common(left, right)
+            if left_score > cur_score {
+                // If we've reached the prefix we're looking for, return the current node
+                if left_child_prefix == *prefix {
+                    return Some(cur_node_prefix);
+                } else {
+                    cur_node_prefix = left_child_prefix;
+                    cur_node = tree.get(&cur_node_prefix).unwrap();
+                }
+            } else if right_score > cur_score {
+                if right_child_prefix == *prefix {
+                    return Some(cur_node_prefix);
+                } else {
+                    cur_node_prefix = right_child_prefix;
+                    cur_node = tree.get(&cur_node_prefix).unwrap();
+                }
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    Some(cur_node_prefix)
 }
 
 // Returns the interior nodes that need to be updated. `root` is the root of the tree (`None` if the
