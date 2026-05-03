@@ -8,7 +8,7 @@ mod test_util;
 pub type Hash = [u8; 32];
 
 /// A bit string of up to 256 bits
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Bitstring {
     // Invariant: every bit after bits_len is 0. This invariant is what makes PartialEq a well-formed
     // equality relation.
@@ -160,7 +160,7 @@ impl core::cmp::Ord for Bitstring {
 
 pub type Prefix = Bitstring;
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, Hash, PartialEq, Eq)]
 pub struct InteriorNode {
     /// The tree hash up to this node
     hash: Hash,
@@ -428,10 +428,10 @@ pub fn single_set_leaf_stage3(
     ret
 }
 
-/// Given a tree that contains `prefix`, finds the nearest neighbor. The distance is via bitstring
-/// similarity plus prefix length tiebreaker (smaller is better). Returns `None` if the tree is
-/// empty or contains just `prefix`. `tree` MUST have the property that it contains every node on
-/// the direct path to `prefix`, as well as every node on the copath.
+/// Given a tree that may or may not contain `prefix`, finds the nearest neighbor. The distance is
+/// via bitstring similarity plus prefix length tiebreaker (smaller is better). Returns `None` if
+/// the tree is empty or contains just `prefix`. `tree` MUST have the property that it contains
+/// every node on the direct path to `prefix`, as well as every node on the copath.
 ///
 /// # Panics
 /// Panics if there is a missing node on the copath to `prefix`
@@ -459,27 +459,27 @@ fn find_nearest_neighbor_in_tree(
     loop {
         let cur_score = key_func(&cur_node_prefix);
         if let Some((left_child_prefix, right_child_prefix)) = cur_node.children {
+            // If our target prefix is our child, then the sibling is the nearest neighbor
+            if left_child_prefix == *prefix {
+                return Some(right_child_prefix);
+            }
+            if right_child_prefix == *prefix {
+                return Some(left_child_prefix);
+            }
+
             let left_score = key_func(&left_child_prefix);
             let right_score = key_func(&right_child_prefix);
 
+            // Recurse right or left, based on the score
             // Note it cannot be the case that both children have a higher score than the parent.
             // One of them has to have a lower score than the parent because the parent =
             // common(left, right)
             if left_score > cur_score {
-                // If we've reached the prefix we're looking for, return the current node
-                if left_child_prefix == *prefix {
-                    return Some(cur_node_prefix);
-                } else {
-                    cur_node_prefix = left_child_prefix;
-                    cur_node = tree.get(&cur_node_prefix).unwrap();
-                }
+                cur_node_prefix = left_child_prefix;
+                cur_node = tree.get(&cur_node_prefix).unwrap();
             } else if right_score > cur_score {
-                if right_child_prefix == *prefix {
-                    return Some(cur_node_prefix);
-                } else {
-                    cur_node_prefix = right_child_prefix;
-                    cur_node = tree.get(&cur_node_prefix).unwrap();
-                }
+                cur_node_prefix = right_child_prefix;
+                cur_node = tree.get(&cur_node_prefix).unwrap();
             } else {
                 break;
             }
@@ -872,6 +872,17 @@ mod tests {
         }
     }
 
+    // ==================== tree operations ====================
+
+    /// Generates a key and value. The key is pseudorandom, a deterministic function of key_num. The
+    /// value is properly random
+    fn gen_key_and_value(rng: &mut impl rand::Rng, key_num: usize) -> ([u8; 32], [u8; 32]) {
+        let key = Sha256::digest((key_num as u64).to_le_bytes());
+        let mut value = [0u8; 32];
+        rng.fill(&mut value);
+        (key.into(), value)
+    }
+
     #[derive(Default)]
     struct InMemoryTree(BTreeMap<Prefix, InteriorNode>);
 
@@ -894,8 +905,8 @@ mod tests {
                 .map(|(p, n)| (*p, *n))
         }
 
-        /// Inserts the given key-value pair and returns the resulting root and inclusion proof
-        fn insert(&mut self, key: [u8; 32], value: [u8; 32]) -> (Hash, Vec<u8>) {
+        /// Inserts the given key-value pair and returns the resulting inclusion proof
+        fn insert(&mut self, key: [u8; 32], value: [u8; 32]) -> Vec<u8> {
             // Do stage1 and fetch the nodes
             let to_fetch = single_set_leaf_stage1(key);
             let stage1_nodes: BTreeMap<_, _> = self.batch_get(to_fetch);
@@ -913,14 +924,9 @@ mod tests {
                 self.0.insert(prefix, node);
             });
 
-            // Return the new root hash and inclusion proof
+            // Return the inclusion proof
             let new_root = self.root().unwrap();
-            let proof = compute_inclusion_proof_after_single_set_leaf_stage3(
-                key,
-                new_root,
-                &combined_nodes,
-            );
-            (new_root.1.hash, proof)
+            compute_inclusion_proof_after_single_set_leaf_stage3(key, new_root, &combined_nodes)
         }
 
         /// Inserts all the given keys and values. Returns the root at the end of all insertions, as
@@ -961,40 +967,69 @@ mod tests {
         let mut rng = rand::rng();
 
         let mut tree = InMemoryTree::default();
-        let leaves: Vec<([u8; 32], [u8; 32])> =
-            (0..100).map(|_| (rng.random(), rng.random())).collect();
 
-        // Insert all the leaves one by one and collect their inclusion proofs
-        let roots_and_proofs = leaves
-            .iter()
-            .cloned()
-            .map(|(key, value)| tree.insert(key, value))
-            .collect::<Vec<_>>();
-        let root = tree.root();
+        // Create 100 leaves where each leaf has as 50% chance of having a key that's already been used
+        let pct_old_keys = 0.5;
+        let mut key_ctr = 0;
+        let mut last_inclusion_proof = Vec::new();
+        let mut all_leaves = Vec::new();
 
-        // Compute the same tree root hash via the reference compute_root
-        let expected_root_hash = reference_root(&leaves);
-        assert_eq!(root.unwrap().1.hash, expected_root_hash);
+        // We will need deduped versions of our leaves so we can use the reference implementation
+        let mut all_leaves_deduped: Vec<([u8; 32], [u8; 32])>;
+        // We will also need those deduped leaves converted to interior nodes for the reference implementation
+        let mut deduped_interior_nodes: Vec<(Bitstring, InteriorNode)>;
 
-        // Now compare 10 random inclusion proofs
-        let leaves_as_interior_nodes: Vec<(Prefix, InteriorNode)> = leaves
-            .iter()
-            .map(|leaf| leaf_to_interior(leaf.0, leaf.1))
-            .collect();
-        for _ in 0..10 {
-            let i = rng.random_range(0..leaves.len());
-            let (computed_root_hash, computed_proof) = roots_and_proofs[i].clone();
-            let (expected_proof, expected_root_hash) =
-                reference_inclusion_proof_and_root(i, leaves_as_interior_nodes[..=i].to_vec());
+        // Add 10 new leaves 50 times. Each time, check the root and the final insertion proof
+        // against the reference
+        for _ in 0..50 {
+            let new_leaves: Vec<([u8; 32], [u8; 32])> = (0..10)
+                .map(|_| {
+                    // Some pct of the time we will use a key that's already been used
+                    if key_ctr > 0 && rng.random::<f64>() < pct_old_keys {
+                        let old_key_num = rng.random_range(0..key_ctr);
+                        gen_key_and_value(&mut rng, old_key_num)
+                    } else {
+                        // Otherwise make a new key and update the counter
+                        let new_key_num = key_ctr;
+                        key_ctr += 1;
+                        gen_key_and_value(&mut rng, new_key_num)
+                    }
+                })
+                .collect();
+            all_leaves.extend(&new_leaves);
 
+            // Update our deduped structures
+            all_leaves_deduped = BTreeMap::from_iter(all_leaves.clone())
+                .iter()
+                .map(|(k, v)| (*k, *v))
+                .collect();
+            deduped_interior_nodes = all_leaves_deduped
+                .iter()
+                .map(|(k, v)| leaf_to_interior(*k, *v))
+                .collect();
+
+            // Insert all the new leaves one by one and collect their inclusion proofs
+            for (key, value) in &new_leaves {
+                last_inclusion_proof = tree.insert(*key, *value);
+            }
+            let computed_root_hash = tree.root().unwrap().1.hash;
+
+            // Check that the inclusion proof of the last insertion matches the reference
+            let (expected_inclusion_proof, expected_root_hash) = {
+                let idx_of_last_inserted_key = all_leaves_deduped
+                    .iter()
+                    .position(|(k, _)| *k == new_leaves.last().unwrap().0)
+                    .expect("Last inserted key should exist in deduped leaves");
+                reference_inclusion_proof_and_root(idx_of_last_inserted_key, deduped_interior_nodes)
+            };
+
+            assert_eq!(last_inclusion_proof, expected_inclusion_proof);
             assert_eq!(computed_root_hash, expected_root_hash);
-            assert_eq!(computed_proof, expected_proof);
-
             assert!(verify_inclusion_proof(
-                leaves[i].0,
-                leaves[i].1,
+                new_leaves.last().unwrap().0,
+                new_leaves.last().unwrap().1,
                 computed_root_hash,
-                &computed_proof
+                &last_inclusion_proof
             ));
         }
     }
@@ -1012,12 +1047,11 @@ mod tests {
 
         // Now do 100 single inserts
         let mut tree2 = InMemoryTree::default();
-        let (mut expected_root_hash, mut expected_proof) = ([0u8; 32], Vec::new());
+        let mut expected_proof = Vec::new();
         for (key, value) in &leaves {
-            let (h, p) = tree2.insert(*key, *value);
-            expected_root_hash = h;
-            expected_proof = p;
+            expected_proof = tree2.insert(*key, *value);
         }
+        let expected_root_hash = tree2.root().unwrap().1.hash;
 
         // The final root from the single inserts above should be the same as the root resulting
         // from batch inserts

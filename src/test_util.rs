@@ -1,3 +1,5 @@
+use std::collections::{BTreeSet, HashSet};
+
 use serde::{Deserialize, Serialize};
 use serde_with::{base64::Base64, serde_as};
 
@@ -6,7 +8,21 @@ use crate::{Hash, InteriorNode, Prefix, leaf_to_interior};
 /// Returns the root of the tree whose leaves and values are given by `keys_and_values`.  This is a
 /// Rust translation of the spec's pseudocode. It is NOT efficient.  It is only used as a reference
 /// for our optimized algorithms.
+///
+/// # Panics
+/// Panics if there is a duplicate key
 pub(crate) fn reference_root(keys_and_values: &[([u8; 32], [u8; 32])]) -> Hash {
+    // If there are any duplciate keys, panic
+    if keys_and_values.len()
+        != keys_and_values
+            .iter()
+            .map(|(k, _)| k)
+            .collect::<HashSet<_>>()
+            .len()
+    {
+        panic!("Duplicate keys found");
+    }
+
     // Convert to interior nodes and then just call reference_inclusion_proof_and_root
     let nodes = keys_and_values
         .iter()
@@ -18,12 +34,20 @@ pub(crate) fn reference_root(keys_and_values: &[([u8; 32], [u8; 32])]) -> Hash {
 /// Returns the inclusion proof of a node at the given index in the list of nodes, as well as the
 /// root hash of the tree. This is a Rust translation of the spec's pseudocode. It is NOT efficient.
 /// It is only used as a reference for our optimized algorithms
+///
+/// # Panics
+/// Panics if there is a duplicate prefix
 pub(crate) fn reference_inclusion_proof_and_root(
     idx: usize,
     mut nodes: Vec<(Prefix, InteriorNode)>,
 ) -> (Vec<u8>, Hash) {
+    // Check tree size and index range
     assert!(!nodes.is_empty(), "Cannot prove inclusion in an empty list");
     assert!(idx < nodes.len(), "Index out of bounds");
+    // If there are any duplicate prefixes, panic
+    if nodes.len() != nodes.iter().map(|(p, _)| p).collect::<HashSet<_>>().len() {
+        panic!("Duplicate prefixes found");
+    }
 
     // Base case of 1
     if nodes.len() == 1 {
