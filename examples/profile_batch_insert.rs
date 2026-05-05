@@ -7,9 +7,7 @@ use std::path::{Path, PathBuf};
 use rand::RngExt;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use sha2::{Digest, Sha256};
-use waict_merkle_patricia_tree::{
-    InteriorNode, Prefix, set_leaf_stage1, set_leaf_stage2, set_leaf_stage3,
-};
+use waict_mpt::{InteriorNode, Prefix, set_leaf_stage1, set_leaf_stage2, set_leaf_stage3};
 
 const PREFILL_COUNT: usize = 250_000;
 const BATCH_SIZE: usize = 1000;

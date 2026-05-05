@@ -6,7 +6,7 @@ use rand::RngExt;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use sha2::{Digest, Sha256};
-use waict_merkle_patricia_tree::{
+use waict_mpt::{
     InteriorNode, Prefix, batch_get_path_and_copath_iterative, set_leaf_stage1, set_leaf_stage2,
     set_leaf_stage3,
 };
@@ -14,7 +14,7 @@ use waict_merkle_patricia_tree::{
 /// The number of entries to put into the SQLite database before we start benchmarks
 const PREFILL_COUNT: usize = 250_000;
 /// The size of the batch we measure for batch-insertion benchmarks
-const BATCH_SIZE: usize = 1000;
+const BATCH_SIZE: usize = 40_000;
 
 // ---------------------------------------------------------------------------
 // Serialization routines
@@ -374,7 +374,7 @@ fn bench_batch_insert_iterative(c: &mut Criterion) {
 
 criterion_group!(
     benches,
-    bench_batch_insert_tworound,
+    //bench_batch_insert_tworound,
     bench_batch_insert_iterative
 );
 criterion_main!(benches);
